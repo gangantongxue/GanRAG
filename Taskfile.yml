@@ -247,7 +247,7 @@ tasks:
       - "{{.DS_PYTHON}} datasets/scripts/build_tuning.py {{.CLI_ARGS}}"
 
   ds-tune:
-    desc: 联合扫描召回参数（task ds-tune VERSION=v3 -- --layer joint --max-queries 3000）
+    desc: 联合扫描召回参数（默认在 train,val 选参、test 只报告；task ds-tune VERSION=v3 -- --layer joint --max-queries 3000）
     env:
       DS_CONFIG: "{{.DS_CONFIG}}"
     cmds:

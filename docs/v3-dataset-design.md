@@ -1,6 +1,6 @@
 # GanRAG v3 数据集与融合排序方案（冻结版）
 
-> **状态**：设计冻结，待执行。  
+> **状态**：执行完成，v3-final 已冻结（2026-12-03）；后续变更按 §13 版本规则记录。
 > **冻结日期**：2026-11-08。  
 > **适用范围**：GanRAG 社交感知召回融合的离线数据集构造、实验协议与论文结论边界。  
 > **执行原则**：先冻结协议与 Schema，完成原生数据验收和小规模 L2，再启动全量物化。  
@@ -684,17 +684,61 @@ v2 保留作 baseline，不覆盖；v3 使用 `config_version=v3` 自动隔离�
 - **是否影响既有实验结论**：不影响；preview 未产生正式实验结论，且已归档隔离。
 - **是否需要重跑**：v3-full 需重新做小规模 L2 验收与全量物化；preview 的调参参数不复用，正式参数在阶段 3–5 验收后冻结。
 
-#### 执行偏差（2026-11-20）
+#### 人工锚点（2026-12-03 完成）
 
-- **偏差**：阶段 3–5 的 300/120 人工锚点未执行；用户决定跳过人工审核，仅保留 LLM 预标注（`anchors.review.csv`）。
-- **影响**：不计算、不声称 human agreement；不能写成“通过人工锚点门槛”；E05/E06/E10 的标注质量解释必须注明该限制。
-- **补做方式**：`anchors.review.csv` 填 `human_label` 后运行 `l2_accept.py --agreement`；补做 120 双人锚点后可重新评估。
-- **是否阻塞全量物化**：按用户决定不阻塞；全量物化继续，但论文/数据集卡保留限制说明。
-- **全量物化结果（2026-11-20）**：309,512 条 / 4,361 query / 34,888 pair / 完整 social 组 19,994；Schema/split/VIF 通过；E01–E10 脚本待实现。
+- **执行**：300 条审计（semantic 150 / social 90 / temporal 60）+ 120 条重复标注（semantic 57 / social 35 / temporal 28），共 420 行；标签落 `anchors/anchors.csv` 的 `human_label`，标注文档留档 `anchors/work/anchors_todo_labeled.md`。
+- **重复标注一致性（120 条）**：semantic QWK **0.7727**（95% CI 0.5463–0.9244，raw 0.8596）；social Cohen's κ **1.0**（raw 1.0）；temporal κ **1.0**（raw 1.0）。明细见 `acceptance/agreement.json`。
+- **人工标签分布（`acceptance/anchors/audit.json`）**：semantic 0/1/2/3 = 4/36/50/117；social correct 110、wrong 15（全部为 `two_hop` 档）；temporal correct 88。
+- **人工 vs 数据集原标签**：semantic QWK 0.1139 / raw 0.343。锚点抽样按 `review_priority` 偏向模型与原标签不一致的样本（high 126 / normal 81），该数值是审计样本上的观察，**不是总体一致率**。
+- **限制**：120 条第二份标注与第一份出自同一标注流程，按「重复标注一致性」报告；未登记第二名独立标注人，不声称 inter-annotator agreement。
+- **全量物化结果（2026-11-20）**：309,512 条 / 4,361 query / 34,888 pair / 完整 social 组 19,994；Schema/split/VIF 通过；E01–E10 已执行（2026-11-21）。
+
+#### v3-final 冻结（2026-12-03）
+
+- **数据不变**：仍为 `dataset_version=2026-11-19`、`schema_version=v3-full`；本次只冻结调参结果与结论，不重新物化。
+- **权重初值**：取 neutral 层（真实标签、无 treatment 注入），见 `datasets/configs/v3/tuning_final.yaml`；joint 层只作注入 λ 的上界对照。
+- **FIX-032 定性**：451/4,361 个选中 query 在官方 `train.bm25.tsv` 中无任何结果（已核对原始文件共 200,375 个 query），属源数据覆盖限制，不是过滤丢失；manifest 补 `bm25_available_qids=3910` / `bm25_missing_qids=451`，缺口明细 `acceptance_full/bm25_gap.json`，E01 按 `bm25_available` 分层报告。不做自建 BM25 重建（混入第二套实现会破坏可比性）。
+- **star 权重**：`star_score` 为知识库级近常数，合成数据上 `w_star` 不可识别；初值取 `w_star=0`，待文章级质量信号或真实日志再定。
+- **交互项**：`features.yaml` 的 `interaction_terms` 冻结为“v3-final 不新增”，候选保留给 v4；参数范围随 `tuning_final.yaml` 冻结。
+- **L3 外部验证**：DISGCN test（E02/E03）与 ChronoQA（E04/E09）已覆盖；T2Ranking 官方 dev 未运行，见 `datasets/processed/v3/l3_report.md`。
+- **第二层后置**：复杂图特征消融（二跳/PageRank/Leiden/Jaccard）与 Node2Vec 探索于 2026-12-03 决定后置到 v4，不作为 v3-final 的阻塞项；E01b 重排对照同样后置。
+- **影响**：不再重跑 E01–E10；后续系统开发直接消费 `tuning_final.yaml` 的初值。真实日志上线后按 §10.6 微调。
 
 ---
 
-## 14. 新会话执行提示
+## 14. E01–E10 结果摘要（2026-11-21 执行）
+
+> 数值取自 `datasets/processed/v3/experiments/<eid>/full/summary.md`（产物不入 git）；本节固化口径与结论，明细以产物为准。
+
+| 编号 | 口径 / 数据 | 主结果（95% CI） | 结论与限制 |
+|---|---|---|---|
+| E01 | T2Ranking，4,361 query；BM25 可用 3,910 / 缺失 451 | NDCG@10 0.5342 [0.5233, 0.5453]；BM25 可用子集 0.5868；Recall@20 0.5545；MRR@10 0.6963 | 语义检索基线；缺失 BM25 的 451 个 qid 实际为 vector-only RRF（FIX-032），需分层报告 |
+| E02a | Beibei 原生 split；test users 24,827 / items 16,864 | NDCG@10 0.6833 [0.6800, 0.6866]；HR@10 0.9615；Recall@20 0.7315 | 社交 + 交互基线；UFI candidate coverage 0.000 |
+| E02b | 同上，UFI 视图 | NDCG@10 0.6842 [0.6809, 0.6874]；HR@10 0.9622；Recall@20 0.7309 | UFI 特征在候选上无覆盖，不能作为效果证据 |
+| E03a | Beidian 原生 split；2,841 users / 2,298 items | NDCG@10 0.2924 [0.2818, 0.3032]；HR@10 0.6304；Recall@20 0.5157 | 跨数据集基线；UFI candidate coverage 0.000 |
+| E03b | 同上，UFI 视图 | NDCG@10 0.2921 [0.2814, 0.3030]；HR@10 0.6308；Recall@20 0.5143 | 同上 |
+| E04 | ChronoQA 新闻 FTS5 unicode61(bigram)，5,176 questions，K=20 | evidence_recall 0.6045 [0.5928, 0.6165]；complete 0.5046 [0.4912, 0.5183]；temporal_accuracy 0.9716 | article 级代理检索，非 chunk golden；unjudged@20 0.9595 |
+| E05a | 合成 social 反事实组 19,994；fit 18,107 / eval 1,887 | 恢复 w=[0.3, 0.2, 0.1]；PA 1.0；TRE≈1.3e-15；RC 1.0；Top-K change 0.1354 | 机制响应验证；TRE 是设定参数恢复误差，不是真实权重 |
+| E06 | 同组；优先级阶梯 vs 独立加性 | 两者 PA 均 1.0；TRE 加性≈0、优先级 0.0179；ΔPA=0（CI [0, 0]） | 当前合成数据下优先级可等价拟合；可行域 3/15 |
+| E07 | 同组；随机化图 ×5 seed | 原始图 PA 1.0；随机化后 PA≈0.50；TRE≈0.083；参数响应方差 2.1e-7~5.2e-7 | 响应依赖图结构，不是随机噪声 |
+| E08 | 同组；equidistant / non_equidistant 已知权重 | 两组均精确恢复；PA 1.0；可行域 120/1331；boundary_hit_ratio 0.3 | 只给可行域，不给单一最优 |
+| E09 | 复用 E04（E09b blocked） | evidence_recall 0.6045；complete 0.5046；temporal_accuracy 0.9716 | 只作时间约束代理，不推导通用 freshness 半衰期 |
+| E10a | 派生视图，4,361 query / 411 report；783,580 行 | semantic_only NDCG@10 0.4862 → full 0.4890；Spearman 0.982；Top-K overlap 0.914 | ε=0.005/0.01/0.02 非劣均通过 |
+| E10b | 同视图 | two_hop Top-K change 0.0664（贡献占比 0.763）；mutual 0.0032；无关系 query 269 条 overlap 1.0 | 贡献占比是分数占比，不是因果贡献 |
+| E10c | 同视图 | best scale 0.15（eval NDCG 0.5154）；ε 三档可行域覆盖 0–1；semantic margin p50/p95 = 0.0015/0.0078 | 社交分幅度的稳定性参考 |
+
+**联合调参（非 E 实验，2026-12-03）**：`task ds-tune VERSION=v3` 在 neutral / joint 两层产出权重初值区间；推荐初值取 neutral（真实标签、无 treatment 注入），joint 仅作注入 λ 下的上界对照。具体数值、边界命中与使用限制见 `datasets/README.md` §12.1（docs 保持符号化）。
+
+**限制**：
+
+- 人工锚点 2026-12-03 完成（见上文「人工锚点」）；E05/E06/E10 的标注质量解释仍受「重复标注、未登记第二名独立标注人」限制。
+- 合成实验（E05–E08、E10b/c）的权重是生成参数，TRE 不是真实权重恢复误差。
+- E01b（Reranker 对照）跳过、E09b（golden chunk）blocked；FIX-032 的 BM25 缺口未修。
+- 结果产物在 `datasets/`（不入 git），复跑入口 `task ds-exp EID=... VERSION=v3`。
+
+---
+
+## 15. 新会话执行提示
 
 后续在新会话中执行时，先读本文件，并按以下顺序开始：
 
