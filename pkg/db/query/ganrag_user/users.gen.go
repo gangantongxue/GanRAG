@@ -31,7 +31,6 @@ func newUser(db *gorm.DB, opts ...gen.DOOption) user {
 	_user.Xid = field.NewString(tableName, "xid")
 	_user.Email = field.NewString(tableName, "email")
 	_user.Username = field.NewString(tableName, "username")
-	_user.PasswordHash = field.NewString(tableName, "password_hash")
 	_user.Status = field.NewInt32(tableName, "status")
 	_user.CreatedAt = field.NewTime(tableName, "created_at")
 	_user.UpdatedAt = field.NewTime(tableName, "updated_at")
@@ -44,15 +43,14 @@ func newUser(db *gorm.DB, opts ...gen.DOOption) user {
 type user struct {
 	userDo userDo
 
-	ALL          field.Asterisk
-	ID           field.Int64
-	Xid          field.String // 业务主键，形如 usr_<xid>（pkg/eid），对外标识
-	Email        field.String
-	Username     field.String
-	PasswordHash field.String
-	Status       field.Int32
-	CreatedAt    field.Time
-	UpdatedAt    field.Time
+	ALL       field.Asterisk
+	ID        field.Int64
+	Xid       field.String // 业务主键，形如 usr_<xid>（pkg/eid），对外标识
+	Email     field.String
+	Username  field.String
+	Status    field.Int32
+	CreatedAt field.Time
+	UpdatedAt field.Time
 
 	fieldMap map[string]field.Expr
 }
@@ -73,7 +71,6 @@ func (u *user) updateTableName(table string) *user {
 	u.Xid = field.NewString(table, "xid")
 	u.Email = field.NewString(table, "email")
 	u.Username = field.NewString(table, "username")
-	u.PasswordHash = field.NewString(table, "password_hash")
 	u.Status = field.NewInt32(table, "status")
 	u.CreatedAt = field.NewTime(table, "created_at")
 	u.UpdatedAt = field.NewTime(table, "updated_at")
@@ -101,12 +98,11 @@ func (u *user) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (u *user) fillFieldMap() {
-	u.fieldMap = make(map[string]field.Expr, 8)
+	u.fieldMap = make(map[string]field.Expr, 7)
 	u.fieldMap["id"] = u.ID
 	u.fieldMap["xid"] = u.Xid
 	u.fieldMap["email"] = u.Email
 	u.fieldMap["username"] = u.Username
-	u.fieldMap["password_hash"] = u.PasswordHash
 	u.fieldMap["status"] = u.Status
 	u.fieldMap["created_at"] = u.CreatedAt
 	u.fieldMap["updated_at"] = u.UpdatedAt

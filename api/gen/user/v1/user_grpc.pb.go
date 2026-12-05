@@ -19,38 +19,54 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	UserService_SendEmailCode_FullMethodName  = "/user.v1.UserService/SendEmailCode"
-	UserService_Register_FullMethodName       = "/user.v1.UserService/Register"
-	UserService_Login_FullMethodName          = "/user.v1.UserService/Login"
-	UserService_Refresh_FullMethodName        = "/user.v1.UserService/Refresh"
-	UserService_GetUser_FullMethodName        = "/user.v1.UserService/GetUser"
-	UserService_UpdatePassword_FullMethodName = "/user.v1.UserService/UpdatePassword"
+	UserService_SendEmailCode_FullMethodName        = "/user.v1.UserService/SendEmailCode"
+	UserService_RegisterStart_FullMethodName        = "/user.v1.UserService/RegisterStart"
+	UserService_RegisterFinish_FullMethodName       = "/user.v1.UserService/RegisterFinish"
+	UserService_LoginStart_FullMethodName           = "/user.v1.UserService/LoginStart"
+	UserService_LoginFinish_FullMethodName          = "/user.v1.UserService/LoginFinish"
+	UserService_ChangePasswordStart_FullMethodName  = "/user.v1.UserService/ChangePasswordStart"
+	UserService_ChangePasswordFinish_FullMethodName = "/user.v1.UserService/ChangePasswordFinish"
+	UserService_ChangePasswordCommit_FullMethodName = "/user.v1.UserService/ChangePasswordCommit"
+	UserService_Refresh_FullMethodName              = "/user.v1.UserService/Refresh"
+	UserService_GetUser_FullMethodName              = "/user.v1.UserService/GetUser"
 )
 
 // UserServiceClient is the client API for UserService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// # UserService 服务：账号生命周期管理
+// UserService 服务：账号生命周期管理（OPAQUE RFC 9807 认证）
 //
-// 提供注册（邮箱+验证码）、登录（邮箱+密码，双 token 签发）、refresh token 轮换、
-// 用户信息查询与修改密码。access token 的校验由 Gateway 负责（本地验签，不回源本服务）。
-// 对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），数据库自增 id 不出服务
-// （对齐根 AGENTS.md「业务主键（XID）规范」）。
+// 认证采用 OPAQUE 多轮流程（见 docs/e2ee.md）：
+//   - 注册：RegisterStart → RegisterFinish（客户端同时上传 E2EE 密钥材料密文）
+//   - 登录：LoginStart → LoginFinish（KE1/KE2/KE3，成功后签发双 token）
+//   - 改密：ChangePasswordStart → ChangePasswordFinish → ChangePasswordCommit
+//
+// 服务器全程不接收密码明文与 export_key。access token 的校验由 Gateway 负责
+// （本地验签，不回源本服务）。对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），
+// 数据库自增 id 不出服务（对齐根 AGENTS.md「业务主键（XID）规范」）。
 // 注：架构文档草案中 service 与 message 同名为 User，proto3 禁止，service 更名为 UserService。
 type UserServiceClient interface {
 	// SendEmailCode 发送邮箱验证码（register / reset_password；验证码存 Redis，SMTP 下发）
 	SendEmailCode(ctx context.Context, in *SendEmailCodeRequest, opts ...grpc.CallOption) (*SendEmailCodeResponse, error)
-	// Register 用户注册（邮箱唯一，密码 bcrypt 哈希存储，需邮箱验证码）
-	Register(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error)
-	// Login 用户登录（邮箱+密码校验凭证，签发 access + refresh 双 token）
-	Login(ctx context.Context, in *LoginRequest, opts ...grpc.CallOption) (*LoginResponse, error)
+	// RegisterStart 注册第一轮：校验邮箱验证码，返回 OPAQUE RegistrationResponse
+	RegisterStart(ctx context.Context, in *RegisterStartRequest, opts ...grpc.CallOption) (*RegisterStartResponse, error)
+	// RegisterFinish 注册第二轮：提交 RegistrationRecord 与 E2EE 密钥材料，创建账号
+	RegisterFinish(ctx context.Context, in *RegisterFinishRequest, opts ...grpc.CallOption) (*RegisterFinishResponse, error)
+	// LoginStart 登录第一轮：提交 KE1，返回 KE2 与一次性 login_id（未知邮箱返回伪记录）
+	LoginStart(ctx context.Context, in *LoginStartRequest, opts ...grpc.CallOption) (*LoginStartResponse, error)
+	// LoginFinish 登录第二轮：提交 KE3，校验通过后签发双 token 并返回密钥材料密文
+	LoginFinish(ctx context.Context, in *LoginFinishRequest, opts ...grpc.CallOption) (*LoginFinishResponse, error)
+	// ChangePasswordStart 改密第一轮（需登录）：用旧密码完成 OPAQUE KE1，返回 KE2 与改密票据
+	ChangePasswordStart(ctx context.Context, in *ChangePasswordStartRequest, opts ...grpc.CallOption) (*ChangePasswordStartResponse, error)
+	// ChangePasswordFinish 改密第二轮：校验 KE3，并用新密码的 RegistrationRequest 换取 RegistrationResponse
+	ChangePasswordFinish(ctx context.Context, in *ChangePasswordFinishRequest, opts ...grpc.CallOption) (*ChangePasswordFinishResponse, error)
+	// ChangePasswordCommit 改密第三轮：提交新 RegistrationRecord 与新 key bundle 密文，替换记录并吊销全部会话
+	ChangePasswordCommit(ctx context.Context, in *ChangePasswordCommitRequest, opts ...grpc.CallOption) (*ChangePasswordCommitResponse, error)
 	// Refresh 轮换 token 对（sessions.token_hash 原地更新；旧 token 复用按无效拒绝）
 	Refresh(ctx context.Context, in *RefreshRequest, opts ...grpc.CallOption) (*RefreshResponse, error)
 	// GetUser 按 xid 查询用户信息（供 Gateway / 其他服务调用）
 	GetUser(ctx context.Context, in *GetUserRequest, opts ...grpc.CallOption) (*GetUserResponse, error)
-	// UpdatePassword 修改密码（校验旧密码，成功后删除该用户全部 sessions）
-	UpdatePassword(ctx context.Context, in *UpdatePasswordRequest, opts ...grpc.CallOption) (*UpdatePasswordResponse, error)
 }
 
 type userServiceClient struct {
@@ -71,20 +87,70 @@ func (c *userServiceClient) SendEmailCode(ctx context.Context, in *SendEmailCode
 	return out, nil
 }
 
-func (c *userServiceClient) Register(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error) {
+func (c *userServiceClient) RegisterStart(ctx context.Context, in *RegisterStartRequest, opts ...grpc.CallOption) (*RegisterStartResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(RegisterResponse)
-	err := c.cc.Invoke(ctx, UserService_Register_FullMethodName, in, out, cOpts...)
+	out := new(RegisterStartResponse)
+	err := c.cc.Invoke(ctx, UserService_RegisterStart_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *userServiceClient) Login(ctx context.Context, in *LoginRequest, opts ...grpc.CallOption) (*LoginResponse, error) {
+func (c *userServiceClient) RegisterFinish(ctx context.Context, in *RegisterFinishRequest, opts ...grpc.CallOption) (*RegisterFinishResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(LoginResponse)
-	err := c.cc.Invoke(ctx, UserService_Login_FullMethodName, in, out, cOpts...)
+	out := new(RegisterFinishResponse)
+	err := c.cc.Invoke(ctx, UserService_RegisterFinish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *userServiceClient) LoginStart(ctx context.Context, in *LoginStartRequest, opts ...grpc.CallOption) (*LoginStartResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LoginStartResponse)
+	err := c.cc.Invoke(ctx, UserService_LoginStart_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *userServiceClient) LoginFinish(ctx context.Context, in *LoginFinishRequest, opts ...grpc.CallOption) (*LoginFinishResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LoginFinishResponse)
+	err := c.cc.Invoke(ctx, UserService_LoginFinish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *userServiceClient) ChangePasswordStart(ctx context.Context, in *ChangePasswordStartRequest, opts ...grpc.CallOption) (*ChangePasswordStartResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ChangePasswordStartResponse)
+	err := c.cc.Invoke(ctx, UserService_ChangePasswordStart_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *userServiceClient) ChangePasswordFinish(ctx context.Context, in *ChangePasswordFinishRequest, opts ...grpc.CallOption) (*ChangePasswordFinishResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ChangePasswordFinishResponse)
+	err := c.cc.Invoke(ctx, UserService_ChangePasswordFinish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *userServiceClient) ChangePasswordCommit(ctx context.Context, in *ChangePasswordCommitRequest, opts ...grpc.CallOption) (*ChangePasswordCommitResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ChangePasswordCommitResponse)
+	err := c.cc.Invoke(ctx, UserService_ChangePasswordCommit_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -111,40 +177,42 @@ func (c *userServiceClient) GetUser(ctx context.Context, in *GetUserRequest, opt
 	return out, nil
 }
 
-func (c *userServiceClient) UpdatePassword(ctx context.Context, in *UpdatePasswordRequest, opts ...grpc.CallOption) (*UpdatePasswordResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UpdatePasswordResponse)
-	err := c.cc.Invoke(ctx, UserService_UpdatePassword_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // UserServiceServer is the server API for UserService service.
 // All implementations must embed UnimplementedUserServiceServer
 // for forward compatibility.
 //
-// # UserService 服务：账号生命周期管理
+// UserService 服务：账号生命周期管理（OPAQUE RFC 9807 认证）
 //
-// 提供注册（邮箱+验证码）、登录（邮箱+密码，双 token 签发）、refresh token 轮换、
-// 用户信息查询与修改密码。access token 的校验由 Gateway 负责（本地验签，不回源本服务）。
-// 对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），数据库自增 id 不出服务
-// （对齐根 AGENTS.md「业务主键（XID）规范」）。
+// 认证采用 OPAQUE 多轮流程（见 docs/e2ee.md）：
+//   - 注册：RegisterStart → RegisterFinish（客户端同时上传 E2EE 密钥材料密文）
+//   - 登录：LoginStart → LoginFinish（KE1/KE2/KE3，成功后签发双 token）
+//   - 改密：ChangePasswordStart → ChangePasswordFinish → ChangePasswordCommit
+//
+// 服务器全程不接收密码明文与 export_key。access token 的校验由 Gateway 负责
+// （本地验签，不回源本服务）。对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），
+// 数据库自增 id 不出服务（对齐根 AGENTS.md「业务主键（XID）规范」）。
 // 注：架构文档草案中 service 与 message 同名为 User，proto3 禁止，service 更名为 UserService。
 type UserServiceServer interface {
 	// SendEmailCode 发送邮箱验证码（register / reset_password；验证码存 Redis，SMTP 下发）
 	SendEmailCode(context.Context, *SendEmailCodeRequest) (*SendEmailCodeResponse, error)
-	// Register 用户注册（邮箱唯一，密码 bcrypt 哈希存储，需邮箱验证码）
-	Register(context.Context, *RegisterRequest) (*RegisterResponse, error)
-	// Login 用户登录（邮箱+密码校验凭证，签发 access + refresh 双 token）
-	Login(context.Context, *LoginRequest) (*LoginResponse, error)
+	// RegisterStart 注册第一轮：校验邮箱验证码，返回 OPAQUE RegistrationResponse
+	RegisterStart(context.Context, *RegisterStartRequest) (*RegisterStartResponse, error)
+	// RegisterFinish 注册第二轮：提交 RegistrationRecord 与 E2EE 密钥材料，创建账号
+	RegisterFinish(context.Context, *RegisterFinishRequest) (*RegisterFinishResponse, error)
+	// LoginStart 登录第一轮：提交 KE1，返回 KE2 与一次性 login_id（未知邮箱返回伪记录）
+	LoginStart(context.Context, *LoginStartRequest) (*LoginStartResponse, error)
+	// LoginFinish 登录第二轮：提交 KE3，校验通过后签发双 token 并返回密钥材料密文
+	LoginFinish(context.Context, *LoginFinishRequest) (*LoginFinishResponse, error)
+	// ChangePasswordStart 改密第一轮（需登录）：用旧密码完成 OPAQUE KE1，返回 KE2 与改密票据
+	ChangePasswordStart(context.Context, *ChangePasswordStartRequest) (*ChangePasswordStartResponse, error)
+	// ChangePasswordFinish 改密第二轮：校验 KE3，并用新密码的 RegistrationRequest 换取 RegistrationResponse
+	ChangePasswordFinish(context.Context, *ChangePasswordFinishRequest) (*ChangePasswordFinishResponse, error)
+	// ChangePasswordCommit 改密第三轮：提交新 RegistrationRecord 与新 key bundle 密文，替换记录并吊销全部会话
+	ChangePasswordCommit(context.Context, *ChangePasswordCommitRequest) (*ChangePasswordCommitResponse, error)
 	// Refresh 轮换 token 对（sessions.token_hash 原地更新；旧 token 复用按无效拒绝）
 	Refresh(context.Context, *RefreshRequest) (*RefreshResponse, error)
 	// GetUser 按 xid 查询用户信息（供 Gateway / 其他服务调用）
 	GetUser(context.Context, *GetUserRequest) (*GetUserResponse, error)
-	// UpdatePassword 修改密码（校验旧密码，成功后删除该用户全部 sessions）
-	UpdatePassword(context.Context, *UpdatePasswordRequest) (*UpdatePasswordResponse, error)
 	mustEmbedUnimplementedUserServiceServer()
 }
 
@@ -158,20 +226,32 @@ type UnimplementedUserServiceServer struct{}
 func (UnimplementedUserServiceServer) SendEmailCode(context.Context, *SendEmailCodeRequest) (*SendEmailCodeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SendEmailCode not implemented")
 }
-func (UnimplementedUserServiceServer) Register(context.Context, *RegisterRequest) (*RegisterResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method Register not implemented")
+func (UnimplementedUserServiceServer) RegisterStart(context.Context, *RegisterStartRequest) (*RegisterStartResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterStart not implemented")
 }
-func (UnimplementedUserServiceServer) Login(context.Context, *LoginRequest) (*LoginResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method Login not implemented")
+func (UnimplementedUserServiceServer) RegisterFinish(context.Context, *RegisterFinishRequest) (*RegisterFinishResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterFinish not implemented")
+}
+func (UnimplementedUserServiceServer) LoginStart(context.Context, *LoginStartRequest) (*LoginStartResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoginStart not implemented")
+}
+func (UnimplementedUserServiceServer) LoginFinish(context.Context, *LoginFinishRequest) (*LoginFinishResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoginFinish not implemented")
+}
+func (UnimplementedUserServiceServer) ChangePasswordStart(context.Context, *ChangePasswordStartRequest) (*ChangePasswordStartResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ChangePasswordStart not implemented")
+}
+func (UnimplementedUserServiceServer) ChangePasswordFinish(context.Context, *ChangePasswordFinishRequest) (*ChangePasswordFinishResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ChangePasswordFinish not implemented")
+}
+func (UnimplementedUserServiceServer) ChangePasswordCommit(context.Context, *ChangePasswordCommitRequest) (*ChangePasswordCommitResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ChangePasswordCommit not implemented")
 }
 func (UnimplementedUserServiceServer) Refresh(context.Context, *RefreshRequest) (*RefreshResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Refresh not implemented")
 }
 func (UnimplementedUserServiceServer) GetUser(context.Context, *GetUserRequest) (*GetUserResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetUser not implemented")
-}
-func (UnimplementedUserServiceServer) UpdatePassword(context.Context, *UpdatePasswordRequest) (*UpdatePasswordResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UpdatePassword not implemented")
 }
 func (UnimplementedUserServiceServer) mustEmbedUnimplementedUserServiceServer() {}
 func (UnimplementedUserServiceServer) testEmbeddedByValue()                     {}
@@ -212,38 +292,128 @@ func _UserService_SendEmailCode_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
-func _UserService_Register_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RegisterRequest)
+func _UserService_RegisterStart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterStartRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(UserServiceServer).Register(ctx, in)
+		return srv.(UserServiceServer).RegisterStart(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: UserService_Register_FullMethodName,
+		FullMethod: UserService_RegisterStart_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(UserServiceServer).Register(ctx, req.(*RegisterRequest))
+		return srv.(UserServiceServer).RegisterStart(ctx, req.(*RegisterStartRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _UserService_Login_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(LoginRequest)
+func _UserService_RegisterFinish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterFinishRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(UserServiceServer).Login(ctx, in)
+		return srv.(UserServiceServer).RegisterFinish(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: UserService_Login_FullMethodName,
+		FullMethod: UserService_RegisterFinish_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(UserServiceServer).Login(ctx, req.(*LoginRequest))
+		return srv.(UserServiceServer).RegisterFinish(ctx, req.(*RegisterFinishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _UserService_LoginStart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LoginStartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UserServiceServer).LoginStart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: UserService_LoginStart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UserServiceServer).LoginStart(ctx, req.(*LoginStartRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _UserService_LoginFinish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LoginFinishRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UserServiceServer).LoginFinish(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: UserService_LoginFinish_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UserServiceServer).LoginFinish(ctx, req.(*LoginFinishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _UserService_ChangePasswordStart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ChangePasswordStartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UserServiceServer).ChangePasswordStart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: UserService_ChangePasswordStart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UserServiceServer).ChangePasswordStart(ctx, req.(*ChangePasswordStartRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _UserService_ChangePasswordFinish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ChangePasswordFinishRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UserServiceServer).ChangePasswordFinish(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: UserService_ChangePasswordFinish_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UserServiceServer).ChangePasswordFinish(ctx, req.(*ChangePasswordFinishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _UserService_ChangePasswordCommit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ChangePasswordCommitRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UserServiceServer).ChangePasswordCommit(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: UserService_ChangePasswordCommit_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UserServiceServer).ChangePasswordCommit(ctx, req.(*ChangePasswordCommitRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -284,24 +454,6 @@ func _UserService_GetUser_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
-func _UserService_UpdatePassword_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UpdatePasswordRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(UserServiceServer).UpdatePassword(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: UserService_UpdatePassword_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(UserServiceServer).UpdatePassword(ctx, req.(*UpdatePasswordRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 // UserService_ServiceDesc is the grpc.ServiceDesc for UserService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -314,12 +466,32 @@ var UserService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _UserService_SendEmailCode_Handler,
 		},
 		{
-			MethodName: "Register",
-			Handler:    _UserService_Register_Handler,
+			MethodName: "RegisterStart",
+			Handler:    _UserService_RegisterStart_Handler,
 		},
 		{
-			MethodName: "Login",
-			Handler:    _UserService_Login_Handler,
+			MethodName: "RegisterFinish",
+			Handler:    _UserService_RegisterFinish_Handler,
+		},
+		{
+			MethodName: "LoginStart",
+			Handler:    _UserService_LoginStart_Handler,
+		},
+		{
+			MethodName: "LoginFinish",
+			Handler:    _UserService_LoginFinish_Handler,
+		},
+		{
+			MethodName: "ChangePasswordStart",
+			Handler:    _UserService_ChangePasswordStart_Handler,
+		},
+		{
+			MethodName: "ChangePasswordFinish",
+			Handler:    _UserService_ChangePasswordFinish_Handler,
+		},
+		{
+			MethodName: "ChangePasswordCommit",
+			Handler:    _UserService_ChangePasswordCommit_Handler,
 		},
 		{
 			MethodName: "Refresh",
@@ -328,10 +500,6 @@ var UserService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetUser",
 			Handler:    _UserService_GetUser_Handler,
-		},
-		{
-			MethodName: "UpdatePassword",
-			Handler:    _UserService_UpdatePassword_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

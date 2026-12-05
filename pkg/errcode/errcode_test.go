@@ -49,11 +49,14 @@ func TestCodeValues(t *testing.T) {
 		CodeResourceExhausted: "CodeResourceExhausted", CodeInternal: "CodeInternal",
 		CodeUnavailable: "CodeUnavailable",
 		// user
+		CodeUserOpaqueMessageInvalid: "CodeUserOpaqueMessageInvalid", CodeUserKeyMaterialInvalid: "CodeUserKeyMaterialInvalid",
 		CodeUserInvalidCredentials: "CodeUserInvalidCredentials", CodeUserTokenInvalid: "CodeUserTokenInvalid",
 		CodeUserTokenExpired: "CodeUserTokenExpired", CodeUserOldPasswordWrong: "CodeUserOldPasswordWrong",
 		CodeUserAuthFailed: "CodeUserAuthFailed", CodeUserEmailCodeInvalid: "CodeUserEmailCodeInvalid",
+		CodeUserLoginStateInvalid: "CodeUserLoginStateInvalid", CodeUserChangeTicketInvalid: "CodeUserChangeTicketInvalid",
 		CodeUserNotFound: "CodeUserNotFound", CodeUserEmailTaken: "CodeUserEmailTaken",
-		CodeUserDisabled: "CodeUserDisabled", CodeUserEmailCodeRateLimited: "CodeUserEmailCodeRateLimited",
+		CodeUserRegisterExpired: "CodeUserRegisterExpired", CodeUserDisabled: "CodeUserDisabled",
+		CodeUserEmailCodeRateLimited: "CodeUserEmailCodeRateLimited", CodeUserLoginLocked: "CodeUserLoginLocked",
 		// repository
 		CodeRepoDirectoryMoveIntoSelf: "CodeRepoDirectoryMoveIntoSelf", CodeRepoKBNotFound: "CodeRepoKBNotFound",
 		CodeRepoDirNotFound: "CodeRepoDirNotFound", CodeRepoArticleNotFound: "CodeRepoArticleNotFound",

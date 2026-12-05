@@ -26,7 +26,7 @@ ganrag_user                          ganrag_repository
 ├────────────┤   │                   ├─────────────────────┤
 │ id         │   │ owner_xid        │ id / xid / owner_xid │
 │ email      │   ├───┐               │ name / visibility │
-│ password_hash     │               │ article/star_count  │
+│ user_e2ee  │   │   │               │ article/star_count  │
 │ ...        │   │   │               └──┬───────┬───────┬──┘
 └─────┬──────┘   │   │                    │       │       │
       │          │   └──────────────────┘       │       │
@@ -86,7 +86,7 @@ ganrag_common（共享基础设施，pkg/asynctask）
 | 标题约束 | 文章标题**不设唯一** | 引用靠 xid 不靠标题；同目录同名仅是编辑体验问题，由应用层提示 |
 | 计数冗余 | `knowledge_bases` 冗余 `article_count`、`star_count` | 列表页高频展示，避免每行 COUNT；同事务内增减 |
 | 登录标识 | `users.email` 唯一（登录/找回密码），`username` 仅展示名可重复 | 身份语义归邮箱；展示名无唯一约束避免改名冲突 |
-| E2EE 认证与密钥材料 | 认证改 OPAQUE（RFC 9807）；`user_e2ee` 存 OPAQUE `RegistrationRecord`、`export_key` 加密的 key bundle、恢复码加密的 recovery bundle、Ed25519/X25519 公钥与套件版本；`users.password_hash` 最终移除 | 服务器不见密码/私钥；密码可恢复、改密与重置不丢历史；AI 聊天不适用 E2EE；详见 [e2ee.md](e2ee.md) |
+| E2EE 认证与密钥材料 | 认证已改 OPAQUE（RFC 9807，2026-12-05）；`user_e2ee` 存 OPAQUE `RegistrationRecord`、`export_key` 加密的 key bundle、恢复码加密的 recovery bundle、Ed25519/X25519 公钥与套件版本；`users.password_hash` 已移除 | 服务器不见密码/私钥；密码可恢复、改密与重置不丢历史；AI 聊天不适用 E2EE；详见 [e2ee.md](e2ee.md) |
 | 会话模型 | refresh token 存储改为 `sessions` 表（每设备一行，`user_id`+`device_id` 唯一） | 支持多端登录与设备管理；轮换原地更新 `token_hash`，旧 token 复用按无效拒绝（不做重用检测） |
 | 验证码存储 | 邮箱验证码存 Redis（TTL、一次性、发送限频），不建表 | 过期与一次性语义由 Redis 天然承担，见 [service/user/docs/architecture.md](../service/user/docs/architecture.md) |
 | Redis Key 规范 | `<服务短名>:<域>:<标识>`（如 `user:email_code:register:<email>`） | 分层命名空间防撞名，服务短名与目录名一致；见根 AGENTS.md「Redis Key 规范」 |
@@ -240,7 +240,7 @@ CREATE TABLE kb_user_relations (
 
 #### users 用户账号
 
-> 现役 `password_hash` 为 bcrypt；E2EE 目标态改用 OPAQUE（服务器不再保存密码哈希），迁移前以本表为准。目标设计与迁移影响见 [e2ee.md](e2ee.md)、[fix.md](fix.md) `FIX-027`。
+> **2026-12-05：认证已切换为 OPAQUE（RFC 9807）**，`password_hash` 由迁移 `0007` 移除，服务器不再保存密码哈希；密钥材料见下方 `user_e2ee`。设计与迁移影响见 [e2ee.md](e2ee.md)、[fix.md](fix.md) `FIX-027`。
 
 ```sql
 CREATE TABLE users (
@@ -248,7 +248,6 @@ CREATE TABLE users (
   xid           VARCHAR(32)      NOT NULL,             -- 业务主键 <前缀>_<xid>（pkg/eid），对外标识
   email         VARCHAR(254) NOT NULL,             -- 登录标识（登录/找回密码）
   username      VARCHAR(64)  NOT NULL DEFAULT '',  -- 展示名，可重复、可不填
-  password_hash VARCHAR(100) NOT NULL,             -- bcrypt 结果
   status        TINYINT      NOT NULL DEFAULT 1,   -- 1 正常 0 禁用
   created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -257,39 +256,39 @@ CREATE TABLE users (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
-#### user_e2ee E2EE 密钥材料（规划，未迁移）
+#### user_e2ee OPAQUE 认证记录与 E2EE 密钥材料（0006 已迁移）
 
-> 目标态表，随 OPAQUE 认证改造新增（`0006+`）；本文档先定结构，不执行迁移。设计见 [e2ee.md](e2ee.md)。
+> 2026-12-05 随 OPAQUE 认证改造落地（迁移 `0006_user_e2ee`）；每用户一行，服务端只存密文与公开材料，不解析内容。设计见 [e2ee.md](e2ee.md)。
 
 ```sql
-CREATE TABLE user_e2ee (                             -- 规划表，未迁移（0006+）
-  id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  user_id                BIGINT UNSIGNED NOT NULL,       -- 逻辑引用 users.id（同服务）
-  user_xid               VARCHAR(32)     NOT NULL,       -- users.xid 全串（同服务冗余）
-  credential_id          VARCHAR(64)     NOT NULL,       -- OPAQUE credential_identifier（= user_xid）
-  opaque_suite           VARCHAR(32)     NOT NULL,       -- 如 ristretto255-SHA512
-  opaque_record          VARBINARY(512)  NOT NULL,       -- RFC 9807 RegistrationRecord 序列化
-  key_bundle_version     SMALLINT UNSIGNED NOT NULL,
-  key_bundle_nonce       VARBINARY(12)   NOT NULL,       -- AES-GCM nonce
-  key_bundle             VARBINARY(512)  NOT NULL,       -- export_key 派生 KEK 加密的 Ed25519/X25519 私钥包
-  recovery_version       SMALLINT UNSIGNED NOT NULL,
-  recovery_salt          VARBINARY(16)   NOT NULL,
-  recovery_nonce         VARBINARY(12)   NOT NULL,
-  recovery_bundle        VARBINARY(512)  NOT NULL,       -- 恢复码派生 KEK 加密的同一 key bundle
-  ed25519_public_key     VARBINARY(32)   NOT NULL,
-  x25519_public_key      VARBINARY(32)   NOT NULL,
-  created_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+CREATE TABLE user_e2ee (
+  id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id            BIGINT UNSIGNED NOT NULL,       -- 逻辑引用 users.id（同服务）
+  user_xid           VARCHAR(32)     NOT NULL,       -- users.xid 全串（同服务冗余）
+  opaque_record      VARBINARY(512)  NOT NULL,       -- RFC 9807 RegistrationRecord 序列化
+  opaque_suite       VARCHAR(64)     NOT NULL,       -- 套件标识（注册/登录必须一致）
+  key_bundle         VARBINARY(256)  NOT NULL,       -- export_key 派生 KEK 加密的 Ed25519/X25519 私钥包
+  key_bundle_nonce   VARBINARY(12)   NOT NULL,
+  key_bundle_version SMALLINT UNSIGNED NOT NULL,
+  recovery_bundle    VARBINARY(256)  NOT NULL,       -- 恢复码派生 KEK 加密的同一 key bundle
+  recovery_nonce     VARBINARY(12)   NOT NULL,
+  recovery_salt      VARBINARY(16)   NOT NULL,
+  recovery_version   SMALLINT UNSIGNED NOT NULL,
+  ed25519_public_key VARBINARY(32)   NOT NULL,       -- 长期签名公钥
+  x25519_public_key  VARBINARY(32)   NOT NULL,       -- 长期协商公钥
+  created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_user_e2ee_user (user_id),
-  UNIQUE KEY uk_user_e2ee_credential (credential_id)
+  UNIQUE KEY uk_user_e2ee_user_id (user_id),
+  UNIQUE KEY uk_user_e2ee_user_xid (user_xid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
-- 每用户一行；改密/重置原地替换密文与 record，不保留密钥历史（YAGNI）；该表不对外展示，不设业务主键 `xid`。
-- `opaque_record` 是 OPAQUE 服务端注册记录（含 OPAQUE AKE 公钥），**不是**聊天身份公钥；服务端按库序列化/反序列化，不解析内部结构。
+- 每用户一行；改密原地替换 `opaque_record` 与 `key_bundle`（`recovery_*` 不变），不保留密钥历史（YAGNI）；该表不对外展示，不设业务主键 `xid`。
+- OPAQUE `credential_identifier` 直接取 `user_xid`，不另存 `credential_id` 列；登录时用 `user_xid` 派生 OPRF 密钥。
+- `opaque_record` 是 OPAQUE 服务端注册记录（含 OPAQUE AKE 公钥），**不是**聊天身份公钥。
 - `key_bundle` / `recovery_bundle` 均由客户端加密，服务端无 `export_key` / 恢复码，无法解密。
-- 恢复码默认强制生成；若产品允许跳过，`recovery_*` 改 NULL，并在 UI 明确「重置将丢失历史私聊」。
+- 恢复码默认强制生成；若产品允许跳过，后续迁移把 `recovery_*` 改 NULL，并在 UI 明确「重置将丢失历史私聊」。
 - 公钥由 User 服务提供给聊天对端；客户端解密 key bundle 后必须校验公钥与 `*_public_key` 一致。
 
 #### sessions 登录会话（替代 refresh_tokens）

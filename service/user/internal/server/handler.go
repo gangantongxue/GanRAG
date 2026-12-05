@@ -3,6 +3,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"time"
@@ -16,16 +18,23 @@ import (
 	"github.com/gangantongxue/GanRAG/service/user/internal/config"
 	"github.com/gangantongxue/GanRAG/service/user/internal/store"
 
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc/codes"
 )
 
 // 展示名约束：可空，非空时 ≤64 字符（不限字符集，仅展示用途）
 const maxUsernameLen = 64
 
-// 密码长度约束（字符数，与架构文档一致）
+// OPAQUE 报文长度上限（防畸形输入/DoS；实测报文远小于此值）
 const (
-	minPasswordLen = 8
-	maxPasswordLen = 64
+	maxOpaqueRegistrationLen = 128 // RegistrationRequest/Response（单个椭圆曲线点）
+	maxOpaqueRecordLen       = 512 // RegistrationRecord（公钥 + masking key + Envelope）
+	maxOpaqueKE1Len          = 512 // KE1（blinded message + nonce + key share）
+	maxOpaqueKE3Len          = 64  // KE3（仅 client MAC）
+	maxKeyBundleLen          = 256 // key bundle / recovery bundle 密文
+	keyBundleNonceLen        = 12  // AES-256-GCM nonce
+	recoverySaltLen          = 16  // 恢复码 KDF 盐
+	longTermPublicKeyLen     = 32  // Ed25519 / X25519 公钥
 )
 
 // 上下文相关业务错误：同一个 store 哨兵错误在不同 RPC 有不同对外契约时的覆盖值
@@ -43,6 +52,18 @@ var (
 	errOldPasswordWrong = errcode.New(errcode.CodeUserOldPasswordWrong, codes.Unauthenticated, "旧密码错误")
 	// errUserDisabled 账号被禁用
 	errUserDisabled = errcode.New(errcode.CodeUserDisabled, codes.FailedPrecondition, "账号已被禁用")
+	// errLoginStateInvalid OPAQUE 登录短态缺失/过期/已使用
+	errLoginStateInvalid = errcode.New(errcode.CodeUserLoginStateInvalid, codes.Unauthenticated, "登录会话已失效，请重新登录")
+	// errRegisterExpired 注册待定态缺失/过期
+	errRegisterExpired = errcode.New(errcode.CodeUserRegisterExpired, codes.Aborted, "注册会话已过期，请重新获取验证码")
+	// errChangeTicketInvalid 改密票据缺失/过期/阶段不符
+	errChangeTicketInvalid = errcode.New(errcode.CodeUserChangeTicketInvalid, codes.Unauthenticated, "改密会话已失效，请重新验证")
+	// errLoginLocked 同邮箱登录失败次数过多（在线爆破退避）
+	errLoginLocked = errcode.New(errcode.CodeUserLoginLocked, codes.ResourceExhausted, "登录失败次数过多，请稍后再试")
+	// errKeyMaterialInvalid E2EE 密钥材料字段不合法
+	errKeyMaterialInvalid = errcode.New(errcode.CodeUserKeyMaterialInvalid, codes.InvalidArgument, "密钥材料不合法")
+	// errOpaqueMessage OPAQUE 认证报文不合法（长度/编码/曲线点）
+	errOpaqueMessage = auth.ErrOpaqueMessage
 )
 
 // Handler 实现 userv1.UserServiceServer
@@ -52,6 +73,8 @@ type Handler struct {
 	jwt    config.JWTConfig // 双 token 签发配置
 	codes  *auth.EmailCode  // 邮箱验证码组件（Redis）
 	mailer *auth.Mailer     // 验证码邮件发送通道
+	opaque *auth.Opaque     // OPAQUE 协议封装
+	rdb    *redis.Client    // Redis（OPAQUE 注册待定态/登录短态/改密票据/失败计数）
 	log    *slog.Logger     // 日志（错误细节只写日志，不回传内部信息）
 }
 
@@ -62,12 +85,15 @@ type Handler struct {
 //   - jwt: JWT 签发配置
 //   - codes: 邮箱验证码组件
 //   - mailer: 验证码邮件发送通道
+//   - opaque: OPAQUE 服务端封装
+//   - rdb: Redis 客户端（与验证码组件同实例，用于认证短态）
 //   - log: 日志实例
 //
 // 返回：
 //   - *Handler: handler 实例
-func NewHandler(st *store.Store, jwt config.JWTConfig, codes *auth.EmailCode, mailer *auth.Mailer, log *slog.Logger) *Handler {
-	return &Handler{st: st, jwt: jwt, codes: codes, mailer: mailer, log: log}
+func NewHandler(st *store.Store, jwt config.JWTConfig, codes *auth.EmailCode, mailer *auth.Mailer,
+	opaque *auth.Opaque, rdb *redis.Client, log *slog.Logger) *Handler {
+	return &Handler{st: st, jwt: jwt, codes: codes, mailer: mailer, opaque: opaque, rdb: rdb, log: log}
 }
 
 // SendEmailCode 发送邮箱验证码（注册 / 找回密码）
@@ -93,96 +119,6 @@ func (h *Handler) SendEmailCode(ctx context.Context, req *userv1.SendEmailCodeRe
 		return nil, errcode.Status(h.log, "SendEmailCode/发送邮件", err)
 	}
 	return &userv1.SendEmailCodeResponse{}, nil
-}
-
-// Register 用户注册（邮箱+验证码+密码）
-//
-// 约束：邮箱合法且唯一、验证码有效（scene=register）、密码 8-64 字符、展示名可空 ≤64 字符。
-// 防枚举：先验验证码、后判邮箱唯一——探测者无有效码只会得到「验证码无效」，
-// 无法借错误差异枚举邮箱是否已注册。
-// 错误码：InvalidArgument 参数不合法；Unauthenticated 验证码无效；AlreadyExists 邮箱已注册。
-func (h *Handler) Register(ctx context.Context, req *userv1.RegisterRequest) (*userv1.RegisterResponse, error) {
-	email := auth.NormalizeEmail(req.Email)
-	if !auth.ValidEmail(email) {
-		return nil, errcode.InvalidArgument("邮箱格式不正确")
-	}
-	if !validPassword(req.Password) {
-		return nil, errcode.InvalidArgument("密码须为 8-64 字符")
-	}
-	if utf8.RuneCountInString(req.Username) > maxUsernameLen {
-		return nil, errcode.InvalidArgument("展示名不能超过 64 字符")
-	}
-	// bcrypt 对超过 72 字节的密码报错，这里提前归为参数不合法
-	hash, err := auth.HashPassword(req.Password)
-	if err != nil {
-		h.log.Warn("注册密码哈希失败", "err", err)
-		return nil, errcode.InvalidArgument("密码不合法")
-	}
-
-	// 先验验证码（一次性，成功即删），再判邮箱唯一：防未持码探测者枚举注册状态
-	if err := h.codes.Verify(ctx, auth.SceneRegister, email, req.Code); err != nil {
-		return nil, errcode.Status(h.log, "Register/校验验证码", err)
-	}
-
-	// ErrEmailTaken 由 errcode.Status 自动映射 AlreadyExists
-	u, err := h.st.CreateUser(ctx, email, req.Username, hash)
-	if err != nil {
-		return nil, errcode.Status(h.log, "Register", err)
-	}
-	return &userv1.RegisterResponse{User: userToProto(u)}, nil
-}
-
-// Login 用户登录（邮箱+密码）
-//
-// 邮箱不存在与密码错误统一返回 Unauthenticated，防止账号枚举。
-// 错误码：Unauthenticated 凭证无效；FailedPrecondition 用户被禁用。
-func (h *Handler) Login(ctx context.Context, req *userv1.LoginRequest) (*userv1.LoginResponse, error) {
-	email := auth.NormalizeEmail(req.Email)
-	if email == "" || req.Password == "" {
-		return nil, errcode.InvalidArgument("邮箱和密码不能为空")
-	}
-
-	u, err := h.st.GetUserByEmail(ctx, email)
-	if err != nil {
-		// 覆盖 NotFound 契约：与密码错误返回同一错误，避免暴露「该邮箱未注册」
-		if errors.Is(err, store.ErrUserNotFound) {
-			h.log.Warn("登录失败：用户不存在", "email", email)
-			return nil, errInvalidCredentials
-		}
-		return nil, errcode.Status(h.log, "Login", err)
-	}
-	if !auth.CheckPassword(u.PasswordHash, req.Password) {
-		h.log.Warn("登录失败：密码错误", "email", email)
-		return nil, errInvalidCredentials
-	}
-	if u.Status == store.StatusDisabled {
-		return nil, errUserDisabled
-	}
-
-	// 生成双 token 并建会话（惰性过期清理在 UpsertSession 事务内）
-	pair, err := h.newPair(u)
-	if err != nil {
-		return nil, err
-	}
-	// 设备 ID 方案 A：合法请求值（请求体 > Gateway did cookie，合并见 Gateway）则沿用，
-	// 否则服务端生成 dev_<xid>；同设备重登 upsert 覆盖旧会话行
-	deviceID := req.DeviceId
-	if !validDeviceID(deviceID) {
-		deviceID = eid.New(eid.Device)
-	}
-	deviceInfo := truncateDeviceInfo(req.DeviceInfo)
-	if err := h.st.UpsertSession(ctx, u.ID, u.Xid, deviceID, deviceInfo,
-		auth.HashRefreshToken(pair.refresh), time.Now().Add(h.jwt.RefreshTTL)); err != nil {
-		return nil, errcode.Status(h.log, "Login/建立会话", err)
-	}
-	return &userv1.LoginResponse{
-		User:             userToProto(u),
-		AccessToken:      pair.access,
-		RefreshToken:     pair.refresh,
-		AccessExpiresIn:  int64(h.jwt.AccessTTL.Seconds()),
-		RefreshExpiresIn: int64(h.jwt.RefreshTTL.Seconds()),
-		DeviceId:         deviceID,
-	}, nil
 }
 
 // Refresh 轮换 token 对：签发新 access + 新 refresh，sessions.token_hash 原地更新
@@ -254,48 +190,6 @@ func (h *Handler) GetUser(ctx context.Context, req *userv1.GetUserRequest) (*use
 	return &userv1.GetUserResponse{User: userToProto(u)}, nil
 }
 
-// UpdatePassword 修改密码：校验旧密码，成功后删除该用户全部登录会话
-//
-// user_xid 由 Gateway 从 access token 解析后注入，不信任请求体。
-// 错误码：InvalidArgument user_xid 不合法或新密码不合法；
-// Unauthenticated 旧密码错误或用户不存在（user_xid 来自 token，失效说明凭证陈旧）。
-func (h *Handler) UpdatePassword(ctx context.Context, req *userv1.UpdatePasswordRequest) (*userv1.UpdatePasswordResponse, error) {
-	if !eid.Match(req.UserXid, eid.User) {
-		return nil, errcode.InvalidArgument("用户标识不合法")
-	}
-	if !validPassword(req.NewPassword) {
-		return nil, errcode.InvalidArgument("新密码须为 8-64 字符")
-	}
-
-	u, err := h.st.GetUserByXID(ctx, req.UserXid)
-	if err != nil {
-		// 覆盖 NotFound 契约：token 里的用户已失效，按认证失败处理
-		if errors.Is(err, store.ErrUserNotFound) {
-			h.log.Warn("改密失败：用户不存在", "user_xid", req.UserXid)
-			return nil, errAuthFailed
-		}
-		return nil, errcode.Status(h.log, "UpdatePassword/查询用户", err)
-	}
-	if !auth.CheckPassword(u.PasswordHash, req.OldPassword) {
-		h.log.Warn("改密失败：旧密码错误", "user_xid", req.UserXid)
-		return nil, errOldPasswordWrong
-	}
-
-	hash, err := auth.HashPassword(req.NewPassword)
-	if err != nil {
-		h.log.Warn("改密密码哈希失败", "err", err)
-		return nil, errcode.InvalidArgument("新密码不合法")
-	}
-	if err := h.st.UpdatePassword(ctx, u.ID, hash); err != nil {
-		if errors.Is(err, store.ErrUserNotFound) {
-			h.log.Warn("改密失败：用户不存在", "user_xid", req.UserXid)
-			return nil, errAuthFailed
-		}
-		return nil, errcode.Status(h.log, "UpdatePassword", err)
-	}
-	return &userv1.UpdatePasswordResponse{}, nil
-}
-
 // tokenPair 新签发的双 token
 type tokenPair struct {
 	access  string // JWT access token
@@ -304,7 +198,7 @@ type tokenPair struct {
 
 // newPair 为用户生成 access + refresh token 对（纯生成，不落库）
 //
-// 落库路径由调用方选择：登录用 CreateSession，刷新用 RotateSession（原地轮换）。
+// 落库路径由调用方选择：登录用 UpsertSession，刷新用 RotateSession（原地轮换）。
 // 返回的 error 已映射为 gRPC status 错误，调用方可直接回传。
 func (h *Handler) newPair(u *dbmodel.User) (*tokenPair, error) {
 	refresh, err := auth.NewRefreshToken()
@@ -318,10 +212,20 @@ func (h *Handler) newPair(u *dbmodel.User) (*tokenPair, error) {
 	return &tokenPair{access: access, refresh: refresh}, nil
 }
 
-// validPassword 校验密码长度：8-64 字符（按字符数，与架构文档一致）
-func validPassword(s string) bool {
-	n := utf8.RuneCountInString(s)
-	return n >= minPasswordLen && n <= maxPasswordLen
+// newStateID 生成一次性认证短态 ID（注册 / 登录 / 改密票据）
+//
+// 仅作 Redis key 标识，不是业务实体，故用 16 字节随机数的十六进制（32 字符）。
+func newStateID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// validUsername 校验展示名：可空，非空时 ≤64 字符
+func validUsername(s string) bool {
+	return utf8.RuneCountInString(s) <= maxUsernameLen
 }
 
 // maxDeviceIDLen 设备码最大长度（对应 sessions.device_id VARCHAR(64)）
@@ -366,4 +270,41 @@ func userToProto(u *dbmodel.User) *userv1.User {
 		CreatedAtUnix: u.CreatedAt.Unix(),
 		UpdatedAtUnix: u.UpdatedAt.Unix(),
 	}
+}
+
+// validateKeyBundle 校验客户端上传的 E2EE 密钥材料字段（服务器不解析密文，只校验结构）
+//
+// requireRecovery 为 true 时要求恢复码包装字段齐全（注册）；改密沿用旧恢复码，不要求。
+func validateKeyBundle(k *userv1.E2EEKeyBundle, requireRecovery bool) error {
+	if k == nil {
+		return errKeyMaterialInvalid
+	}
+	if n := len(k.KeyBundle); n == 0 || n > maxKeyBundleLen {
+		return errKeyMaterialInvalid
+	}
+	if len(k.KeyBundleNonce) != keyBundleNonceLen {
+		return errKeyMaterialInvalid
+	}
+	if k.KeyBundleVersion == 0 {
+		return errKeyMaterialInvalid
+	}
+	if len(k.Ed25519PublicKey) != longTermPublicKeyLen || len(k.X25519PublicKey) != longTermPublicKeyLen {
+		return errKeyMaterialInvalid
+	}
+	if !requireRecovery {
+		return nil
+	}
+	if n := len(k.RecoveryBundle); n == 0 || n > maxKeyBundleLen {
+		return errKeyMaterialInvalid
+	}
+	if len(k.RecoveryNonce) != keyBundleNonceLen {
+		return errKeyMaterialInvalid
+	}
+	if len(k.RecoverySalt) != recoverySaltLen {
+		return errKeyMaterialInvalid
+	}
+	if k.RecoveryVersion == 0 {
+		return errKeyMaterialInvalid
+	}
+	return nil
 }

@@ -2,6 +2,8 @@
 //
 // 每个转发 handler 做三件事：绑定并校验请求体 → 调用 gRPC 客户端 →
 // 成功用 protojson 直出响应，失败映射为统一错误体。
+// 认证采用 OPAQUE 多轮流程，HTTP 层只透传协议报文（JSON 中为 base64 字符串），
+// 不了解协议细节，也不接触密码明文（docs/e2ee.md）。
 package handler
 
 import (
@@ -39,33 +41,70 @@ func NewUserHandler(conn *grpc.ClientConn, log *slog.Logger) *UserHandler {
 	return &UserHandler{client: userv1.NewUserServiceClient(conn), log: log}
 }
 
-// registerRequest POST /api/v1/auth/register 请求体
-type registerRequest struct {
-	Email    string `json:"email"`    // 邮箱（唯一登录标识）
-	Code     string `json:"code"`     // 邮箱验证码（scene=register）
-	Password string `json:"password"` // 8-64 字符
-	Username string `json:"username"` // 展示名，可选（≤64 字符）
+// registerStartRequest POST /api/v1/auth/register/start 请求体
+type registerStartRequest struct {
+	Email               string `json:"email"`                // 邮箱（唯一登录标识）
+	Code                string `json:"code"`                 // 邮箱验证码（scene=register）
+	Username            string `json:"username"`             // 展示名，可选（≤64 字符）
+	RegistrationRequest []byte `json:"registration_request"` // OPAQUE RegistrationRequest（base64）
 }
 
-// loginRequest POST /api/v1/auth/login 请求体
-type loginRequest struct {
-	Email      string `json:"email"`
-	Password   string `json:"password"`
+// e2eeKeyBundle 客户端加密后的长期密钥包与恢复包（服务器只存不解析）
+type e2eeKeyBundle struct {
+	KeyBundle        []byte `json:"key_bundle"`
+	KeyBundleNonce   []byte `json:"key_bundle_nonce"`
+	KeyBundleVersion uint32 `json:"key_bundle_version"`
+	RecoveryBundle   []byte `json:"recovery_bundle"`
+	RecoveryNonce    []byte `json:"recovery_nonce"`
+	RecoverySalt     []byte `json:"recovery_salt"`
+	RecoveryVersion  uint32 `json:"recovery_version"`
+	Ed25519PublicKey []byte `json:"ed25519_public_key"`
+	X25519PublicKey  []byte `json:"x25519_public_key"`
+}
+
+// registerFinishRequest POST /api/v1/auth/register/finish 请求体
+type registerFinishRequest struct {
+	RegistrationID     string         `json:"registration_id"`
+	RegistrationRecord []byte         `json:"registration_record"` // OPAQUE RegistrationRecord（base64）
+	KeyBundle          *e2eeKeyBundle `json:"key_bundle"`
+}
+
+// loginStartRequest POST /api/v1/auth/login/start 请求体
+type loginStartRequest struct {
+	Email string `json:"email"`
+	Ke1   []byte `json:"ke1"` // OPAQUE KE1（base64）
+}
+
+// loginFinishRequest POST /api/v1/auth/login/finish 请求体
+type loginFinishRequest struct {
+	LoginID    string `json:"login_id"`
+	Ke3        []byte `json:"ke3"`         // OPAQUE KE3（base64）
 	DeviceID   string `json:"device_id"`   // 设备码（可选；前端 localStorage 回填）
 	DeviceInfo string `json:"device_info"` // 设备信息（可选；缺省取 User-Agent）
+}
+
+// changePasswordStartRequest POST /api/v1/users/me/password/start 请求体
+type changePasswordStartRequest struct {
+	Ke1 []byte `json:"ke1"` // 旧密码生成的 OPAQUE KE1（base64）
+}
+
+// changePasswordFinishRequest POST /api/v1/users/me/password/finish 请求体
+type changePasswordFinishRequest struct {
+	ChangeID            string `json:"change_id"`
+	Ke3                 []byte `json:"ke3"`
+	RegistrationRequest []byte `json:"registration_request"` // 新密码的 OPAQUE RegistrationRequest
+}
+
+// changePasswordCommitRequest POST /api/v1/users/me/password/commit 请求体
+type changePasswordCommitRequest struct {
+	ChangeID           string         `json:"change_id"`
+	RegistrationRecord []byte         `json:"registration_record"`
+	KeyBundle          *e2eeKeyBundle `json:"key_bundle"`
 }
 
 // refreshRequest POST /api/v1/auth/refresh 请求体
 type refreshRequest struct {
 	RefreshToken string `json:"refresh_token"` // 不透明 refresh 令牌
-}
-
-// updatePasswordRequest PUT /api/v1/users/me/password 请求体
-//
-// 不含用户标识：由 Gateway 从 access token 解析后注入，不信任请求体。
-type updatePasswordRequest struct {
-	OldPassword string `json:"old_password"`
-	NewPassword string `json:"new_password"` // 8-64 字符
 }
 
 // sendEmailCodeRequest POST /api/v1/auth/email-code 请求体
@@ -88,33 +127,58 @@ func (h *UserHandler) SendEmailCode(ctx context.Context, c *app.RequestContext) 
 	h.respond(c, resp, err, "send_email_code")
 }
 
-// Register 注册（公开路由）
-//
-// 返回：
-//   - HTTP 200: protojson 直出 RegisterResponse
-//   - 其余: gRPC 状态码映射后的统一错误体
-func (h *UserHandler) Register(ctx context.Context, c *app.RequestContext) {
-	var req registerRequest
+// RegisterStart 注册第一轮（公开路由）
+func (h *UserHandler) RegisterStart(ctx context.Context, c *app.RequestContext) {
+	var req registerStartRequest
 	if err := c.Bind(&req); err != nil {
 		writeError(c, 400, "请求体不合法")
 		return
 	}
-	resp, err := h.client.Register(ctx, &userv1.RegisterRequest{
-		Email:    req.Email,
-		Code:     req.Code,
-		Password: req.Password,
-		Username: req.Username,
+	resp, err := h.client.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email:               req.Email,
+		Code:                req.Code,
+		Username:            req.Username,
+		RegistrationRequest: req.RegistrationRequest,
 	})
-	h.respond(c, resp, err, "register")
+	h.respond(c, resp, err, "register_start")
 }
 
-// Login 登录（公开路由）
+// RegisterFinish 注册第二轮（公开路由）
+func (h *UserHandler) RegisterFinish(ctx context.Context, c *app.RequestContext) {
+	var req registerFinishRequest
+	if err := c.Bind(&req); err != nil {
+		writeError(c, 400, "请求体不合法")
+		return
+	}
+	resp, err := h.client.RegisterFinish(ctx, &userv1.RegisterFinishRequest{
+		RegistrationId:     req.RegistrationID,
+		RegistrationRecord: req.RegistrationRecord,
+		KeyBundle:          toProtoKeyBundle(req.KeyBundle),
+	})
+	h.respond(c, resp, err, "register_finish")
+}
+
+// LoginStart 登录第一轮（公开路由）
+func (h *UserHandler) LoginStart(ctx context.Context, c *app.RequestContext) {
+	var req loginStartRequest
+	if err := c.Bind(&req); err != nil {
+		writeError(c, 400, "请求体不合法")
+		return
+	}
+	resp, err := h.client.LoginStart(ctx, &userv1.LoginStartRequest{
+		Email: req.Email,
+		Ke1:   req.Ke1,
+	})
+	h.respond(c, resp, err, "login_start")
+}
+
+// LoginFinish 登录第二轮（公开路由）
 //
 // 设备 ID 取值优先级（data-model.md「设备标识（device_id）口径」）：
 // 请求体（前端 localStorage）> did cookie > 留空由 user 服务生成；
 // 登录成功后 Set-Cookie did=（HttpOnly + SameSite=Lax，每次登录续期 1 年）。
-func (h *UserHandler) Login(ctx context.Context, c *app.RequestContext) {
-	var req loginRequest
+func (h *UserHandler) LoginFinish(ctx context.Context, c *app.RequestContext) {
+	var req loginFinishRequest
 	if err := c.Bind(&req); err != nil {
 		writeError(c, 400, "请求体不合法")
 		return
@@ -129,9 +193,9 @@ func (h *UserHandler) Login(ctx context.Context, c *app.RequestContext) {
 		// 缺省取 User-Agent 截断 255 字符（仅设备列表展示用）
 		deviceInfo = truncateDeviceInfo(string(c.Request.Header.UserAgent()))
 	}
-	resp, err := h.client.Login(ctx, &userv1.LoginRequest{
-		Email:      req.Email,
-		Password:   req.Password,
+	resp, err := h.client.LoginFinish(ctx, &userv1.LoginFinishRequest{
+		LoginId:    req.LoginID,
+		Ke3:        req.Ke3,
 		DeviceId:   deviceID,
 		DeviceInfo: deviceInfo,
 	})
@@ -139,28 +203,73 @@ func (h *UserHandler) Login(ctx context.Context, c *app.RequestContext) {
 		// cookie 收敛为本次生效的设备码（与请求体不一致时以响应为准）
 		h.setDidCookie(c, resp.GetDeviceId())
 	}
-	h.respond(c, resp, err, "login")
+	h.respond(c, resp, err, "login_finish")
 }
 
-// maxDeviceInfoLen 设备信息最大长度（对应 sessions.device_info VARCHAR(255)）
-const maxDeviceInfoLen = 255
-
-// truncateDeviceInfo 设备信息截断到 255 字符（按字符数，与 VARCHAR(255) 口径一致）
-func truncateDeviceInfo(s string) string {
-	r := []rune(s)
-	if len(r) > maxDeviceInfoLen {
-		return string(r[:maxDeviceInfoLen])
+// ChangePasswordStart 改密第一轮（需验签）
+//
+// 用户 xid 由验签结果注入请求，不信任请求体。
+func (h *UserHandler) ChangePasswordStart(ctx context.Context, c *app.RequestContext) {
+	var req changePasswordStartRequest
+	if err := c.Bind(&req); err != nil {
+		writeError(c, 400, "请求体不合法")
+		return
 	}
-	return s
+	resp, err := h.client.ChangePasswordStart(ctx, &userv1.ChangePasswordStartRequest{
+		UserXid: auth.UserXID(c),
+		Ke1:     req.Ke1,
+	})
+	h.respond(c, resp, err, "change_password_start")
 }
 
-// setDidCookie 设备码 cookie：HttpOnly + SameSite=Lax，Max-Age 1 年每次登录续期；
-// Secure 随请求是否 HTTPS 动态置位（生产 https 自动带，本地 http 开发不受影响）
-func (h *UserHandler) setDidCookie(c *app.RequestContext, deviceID string) {
-	https := string(c.Request.URI().Scheme()) == "https" ||
-		c.Request.Header.Get("X-Forwarded-Proto") == "https"
-	c.SetCookie("did", deviceID, 31536000, "/", "",
-		protocol.CookieSameSiteLaxMode, https, true)
+// ChangePasswordFinish 改密第二轮（需验签）
+func (h *UserHandler) ChangePasswordFinish(ctx context.Context, c *app.RequestContext) {
+	var req changePasswordFinishRequest
+	if err := c.Bind(&req); err != nil {
+		writeError(c, 400, "请求体不合法")
+		return
+	}
+	resp, err := h.client.ChangePasswordFinish(ctx, &userv1.ChangePasswordFinishRequest{
+		UserXid:             auth.UserXID(c),
+		ChangeId:            req.ChangeID,
+		Ke3:                 req.Ke3,
+		RegistrationRequest: req.RegistrationRequest,
+	})
+	h.respond(c, resp, err, "change_password_finish")
+}
+
+// ChangePasswordCommit 改密第三轮（需验签）
+func (h *UserHandler) ChangePasswordCommit(ctx context.Context, c *app.RequestContext) {
+	var req changePasswordCommitRequest
+	if err := c.Bind(&req); err != nil {
+		writeError(c, 400, "请求体不合法")
+		return
+	}
+	resp, err := h.client.ChangePasswordCommit(ctx, &userv1.ChangePasswordCommitRequest{
+		UserXid:            auth.UserXID(c),
+		ChangeId:           req.ChangeID,
+		RegistrationRecord: req.RegistrationRecord,
+		KeyBundle:          toProtoKeyBundle(req.KeyBundle),
+	})
+	h.respond(c, resp, err, "change_password_commit")
+}
+
+// toProtoKeyBundle HTTP 请求体 → proto 密钥材料（nil 安全）
+func toProtoKeyBundle(k *e2eeKeyBundle) *userv1.E2EEKeyBundle {
+	if k == nil {
+		return nil
+	}
+	return &userv1.E2EEKeyBundle{
+		KeyBundle:        k.KeyBundle,
+		KeyBundleNonce:   k.KeyBundleNonce,
+		KeyBundleVersion: k.KeyBundleVersion,
+		RecoveryBundle:   k.RecoveryBundle,
+		RecoveryNonce:    k.RecoveryNonce,
+		RecoverySalt:     k.RecoverySalt,
+		RecoveryVersion:  k.RecoveryVersion,
+		Ed25519PublicKey: k.Ed25519PublicKey,
+		X25519PublicKey:  k.X25519PublicKey,
+	}
 }
 
 // Refresh 刷新令牌对（公开路由，按设计必须绕过 access 校验）
@@ -186,21 +295,25 @@ func (h *UserHandler) Me(ctx context.Context, c *app.RequestContext) {
 	h.respond(c, resp, err, "get_user")
 }
 
-// UpdatePassword 修改当前用户密码（需验签）
-//
-// 用户 xid 由验签结果注入请求，不信任请求体。
-func (h *UserHandler) UpdatePassword(ctx context.Context, c *app.RequestContext) {
-	var req updatePasswordRequest
-	if err := c.Bind(&req); err != nil {
-		writeError(c, 400, "请求体不合法")
-		return
+// maxDeviceInfoLen 设备信息最大长度（对应 sessions.device_info VARCHAR(255)）
+const maxDeviceInfoLen = 255
+
+// truncateDeviceInfo 设备信息截断到 255 字符（按字符数，与 VARCHAR(255) 口径一致）
+func truncateDeviceInfo(s string) string {
+	r := []rune(s)
+	if len(r) > maxDeviceInfoLen {
+		return string(r[:maxDeviceInfoLen])
 	}
-	resp, err := h.client.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{
-		UserXid:     auth.UserXID(c),
-		OldPassword: req.OldPassword,
-		NewPassword: req.NewPassword,
-	})
-	h.respond(c, resp, err, "update_password")
+	return s
+}
+
+// setDidCookie 设备码 cookie：HttpOnly + SameSite=Lax，Max-Age 1 年每次登录续期；
+// Secure 随请求是否 HTTPS 动态置位（生产 https 自动带，本地 http 开发不受影响）
+func (h *UserHandler) setDidCookie(c *app.RequestContext, deviceID string) {
+	https := string(c.Request.URI().Scheme()) == "https" ||
+		c.Request.Header.Get("X-Forwarded-Proto") == "https"
+	c.SetCookie("did", deviceID, 31536000, "/", "",
+		protocol.CookieSameSiteLaxMode, https, true)
 }
 
 // respond 统一处理 gRPC 调用结果：成功 protojson 直出，失败映射统一错误体

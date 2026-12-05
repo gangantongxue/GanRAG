@@ -4,26 +4,37 @@ package user.v1;
 
 option go_package = "github.com/gangantongxue/GanRAG/api/gen/user/v1;userv1";
 
-// UserService 服务：账号生命周期管理
+// UserService 服务：账号生命周期管理（OPAQUE RFC 9807 认证）
 //
-// 提供注册（邮箱+验证码）、登录（邮箱+密码，双 token 签发）、refresh token 轮换、
-// 用户信息查询与修改密码。access token 的校验由 Gateway 负责（本地验签，不回源本服务）。
-// 对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），数据库自增 id 不出服务
-// （对齐根 AGENTS.md「业务主键（XID）规范」）。
+// 认证采用 OPAQUE 多轮流程（见 docs/e2ee.md）：
+//   - 注册：RegisterStart → RegisterFinish（客户端同时上传 E2EE 密钥材料密文）
+//   - 登录：LoginStart → LoginFinish（KE1/KE2/KE3，成功后签发双 token）
+//   - 改密：ChangePasswordStart → ChangePasswordFinish → ChangePasswordCommit
+// 服务器全程不接收密码明文与 export_key。access token 的校验由 Gateway 负责
+// （本地验签，不回源本服务）。对外标识一律 xid 全串（pkg/eid，如 usr_<xid>），
+// 数据库自增 id 不出服务（对齐根 AGENTS.md「业务主键（XID）规范」）。
 // 注：架构文档草案中 service 与 message 同名为 User，proto3 禁止，service 更名为 UserService。
 service UserService {
   // SendEmailCode 发送邮箱验证码（register / reset_password；验证码存 Redis，SMTP 下发）
   rpc SendEmailCode(SendEmailCodeRequest) returns (SendEmailCodeResponse);
-  // Register 用户注册（邮箱唯一，密码 bcrypt 哈希存储，需邮箱验证码）
-  rpc Register(RegisterRequest) returns (RegisterResponse);
-  // Login 用户登录（邮箱+密码校验凭证，签发 access + refresh 双 token）
-  rpc Login(LoginRequest) returns (LoginResponse);
+  // RegisterStart 注册第一轮：校验邮箱验证码，返回 OPAQUE RegistrationResponse
+  rpc RegisterStart(RegisterStartRequest) returns (RegisterStartResponse);
+  // RegisterFinish 注册第二轮：提交 RegistrationRecord 与 E2EE 密钥材料，创建账号
+  rpc RegisterFinish(RegisterFinishRequest) returns (RegisterFinishResponse);
+  // LoginStart 登录第一轮：提交 KE1，返回 KE2 与一次性 login_id（未知邮箱返回伪记录）
+  rpc LoginStart(LoginStartRequest) returns (LoginStartResponse);
+  // LoginFinish 登录第二轮：提交 KE3，校验通过后签发双 token 并返回密钥材料密文
+  rpc LoginFinish(LoginFinishRequest) returns (LoginFinishResponse);
+  // ChangePasswordStart 改密第一轮（需登录）：用旧密码完成 OPAQUE KE1，返回 KE2 与改密票据
+  rpc ChangePasswordStart(ChangePasswordStartRequest) returns (ChangePasswordStartResponse);
+  // ChangePasswordFinish 改密第二轮：校验 KE3，并用新密码的 RegistrationRequest 换取 RegistrationResponse
+  rpc ChangePasswordFinish(ChangePasswordFinishRequest) returns (ChangePasswordFinishResponse);
+  // ChangePasswordCommit 改密第三轮：提交新 RegistrationRecord 与新 key bundle 密文，替换记录并吊销全部会话
+  rpc ChangePasswordCommit(ChangePasswordCommitRequest) returns (ChangePasswordCommitResponse);
   // Refresh 轮换 token 对（sessions.token_hash 原地更新；旧 token 复用按无效拒绝）
   rpc Refresh(RefreshRequest) returns (RefreshResponse);
   // GetUser 按 xid 查询用户信息（供 Gateway / 其他服务调用）
   rpc GetUser(GetUserRequest) returns (GetUserResponse);
-  // UpdatePassword 修改密码（校验旧密码，成功后删除该用户全部 sessions）
-  rpc UpdatePassword(UpdatePasswordRequest) returns (UpdatePasswordResponse);
 }
 
 message User {
@@ -42,31 +53,107 @@ message SendEmailCodeRequest {
 // SendEmailCodeResponse 防枚举：不回传验证码是否发出等细节
 message SendEmailCodeResponse {}
 
-message RegisterRequest {
+// RegisterStartRequest 注册第一轮请求（验证码先校验，防未持码探测邮箱是否注册）
+message RegisterStartRequest {
   string email = 1;      // 邮箱（唯一）
   string code = 2;       // 邮箱验证码（scene=register）
-  string password = 3;   // 8-64 字符
-  string username = 4;   // 展示名，可选（≤64 字符）
+  string username = 3;   // 展示名，可选（≤64 字符）
+  bytes  registration_request = 4; // OPAQUE RegistrationRequest 序列化（密码盲化后）
 }
-// RegisterResponse 注册成功不返回 token，前端随后走登录
-message RegisterResponse {
+message RegisterStartResponse {
+  string registration_id = 1;          // 一次性注册待定态 ID（Redis，TTL 10 分钟）
+  bytes  registration_response = 2;    // OPAQUE RegistrationResponse 序列化
+  string client_identity = 3;          // OPAQUE client identity（= 预生成的 user_xid）
+  string server_identity = 4;          // OPAQUE server identity（参与 AKE transcript）
+  string opaque_suite = 5;             // 套件标识（客户端必须使用同一套件）
+}
+
+// E2EEKeyBundle 客户端加密后的长期密钥包与恢复包（服务器只存不解析）
+message E2EEKeyBundle {
+  bytes  key_bundle = 1;           // export_key 派生 KEK 加密的 KeyBundleV1 密文
+  bytes  key_bundle_nonce = 2;     // 12 字节 AES-256-GCM nonce
+  uint32 key_bundle_version = 3;   // key bundle 格式版本（KeyBundleV1=1）
+  bytes  recovery_bundle = 4;      // 恢复码派生 KEK 加密的同一 key bundle 密文
+  bytes  recovery_nonce = 5;       // 12 字节 nonce
+  bytes  recovery_salt = 6;        // 16 字节恢复码 KDF 盐
+  uint32 recovery_version = 7;     // 恢复码包装版本
+  bytes  ed25519_public_key = 8;   // 32 字节长期签名公钥
+  bytes  x25519_public_key = 9;    // 32 字节长期协商公钥
+}
+
+message RegisterFinishRequest {
+  string registration_id = 1;      // RegisterStart 返回的待定态 ID
+  bytes  registration_record = 2;  // OPAQUE RegistrationRecord 序列化
+  E2EEKeyBundle key_bundle = 3;    // E2EE 密钥材料（必填）
+}
+// RegisterFinishResponse 注册成功不返回 token，前端随后走登录
+message RegisterFinishResponse {
   User user = 1;
 }
 
-message LoginRequest {
+message LoginStartRequest {
   string email = 1;
-  string password = 2;
+  bytes  ke1 = 2;        // OPAQUE KE1 序列化
+}
+message LoginStartResponse {
+  string login_id = 1;          // 一次性登录短态 ID（Redis，TTL 2 分钟）
+  bytes  ke2 = 2;               // OPAQUE KE2 序列化
+  string client_identity = 3;   // OPAQUE client identity（真实用户为 user_xid；伪记录为临时 xid）
+  string server_identity = 4;   // OPAQUE server identity
+  string opaque_suite = 5;      // 套件标识
+}
+
+message LoginFinishRequest {
+  string login_id = 1;
+  bytes  ke3 = 2;          // OPAQUE KE3 序列化
   string device_id = 3;    // 设备码（可选；合法则沿用，否则服务端生成，口径见 docs/data-model.md「设备标识（device_id）口径」）
   string device_info = 4;  // 设备信息（可选；前端展示名，缺省由 Gateway 取 User-Agent 截断 255）
 }
-message LoginResponse {
+message LoginFinishResponse {
   User   user = 1;
-  string access_token = 2;   // JWT，15 分钟
-  string refresh_token = 3;  // 不透明串，7 天
+  string access_token = 2;        // JWT，15 分钟
+  string refresh_token = 3;       // 不透明串，7 天
   int64  access_expires_in = 4;   // access 有效期（秒）
   int64  refresh_expires_in = 5;  // refresh 有效期（秒）
-  string device_id = 6;      // 回填：本次生效的设备码（前端存 localStorage，Gateway 设 `did` cookie）
+  string device_id = 6;           // 回填：本次生效的设备码（前端存 localStorage，Gateway 设 `did` cookie）
+  // 密钥材料密文（客户端用 export_key 派生 KEK 解密并校验公钥一致）
+  bytes  key_bundle = 7;
+  bytes  key_bundle_nonce = 8;
+  uint32 key_bundle_version = 9;
+  bytes  ed25519_public_key = 10;
+  bytes  x25519_public_key = 11;
+  string opaque_suite = 12;
 }
+
+message ChangePasswordStartRequest {
+  string user_xid = 1;   // 由 Gateway 从 access token 解析后注入，不信任请求体
+  bytes  ke1 = 2;        // 用旧密码生成的 OPAQUE KE1
+}
+message ChangePasswordStartResponse {
+  string change_id = 1;         // 一次性改密票据（Redis，TTL 5 分钟）
+  bytes  ke2 = 2;
+  string client_identity = 3;
+  string server_identity = 4;
+  string opaque_suite = 5;
+}
+
+message ChangePasswordFinishRequest {
+  string user_xid = 1;            // 由 Gateway 从 access token 解析后注入
+  string change_id = 2;
+  bytes  ke3 = 3;                 // 旧密码 KE3（证明持有旧凭证）
+  bytes  registration_request = 4; // 用新密码生成的 OPAQUE RegistrationRequest
+}
+message ChangePasswordFinishResponse {
+  bytes registration_response = 1; // OPAQUE RegistrationResponse 序列化
+}
+
+message ChangePasswordCommitRequest {
+  string user_xid = 1;             // 由 Gateway 从 access token 解析后注入
+  string change_id = 2;
+  bytes  registration_record = 3;  // 新密码的 OPAQUE RegistrationRecord
+  E2EEKeyBundle key_bundle = 4;    // 用新 export_key 重新加密的 key bundle（recovery_* 保持不变由服务端沿用）
+}
+message ChangePasswordCommitResponse {}
 
 message RefreshRequest {
   string refresh_token = 1;
@@ -84,10 +171,3 @@ message GetUserRequest {
 message GetUserResponse {
   User user = 1;
 }
-
-message UpdatePasswordRequest {
-  string user_xid = 1;   // 由 Gateway 从 access token 解析后注入，不信任请求体
-  string old_password = 2;
-  string new_password = 3; // 8-64 字符
-}
-message UpdatePasswordResponse {}

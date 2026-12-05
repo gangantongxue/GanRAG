@@ -33,7 +33,7 @@ func newTestStore(t *testing.T) (*Store, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
-	if err := db.AutoMigrate(&dbmodel.User{}, &dbmodel.Session{}, &dbmodel.UserFollow{}); err != nil {
+	if err := db.AutoMigrate(&dbmodel.User{}, &dbmodel.Session{}, &dbmodel.UserFollow{}, &dbmodel.UserE2ee{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 	// 对齐迁移 0002_sessions 的组合唯一索引（AutoMigrate 从模型标签推不出组合唯一索引）
@@ -46,27 +46,45 @@ func newTestStore(t *testing.T) (*Store, *gorm.DB) {
 // mustCreateUser 创建测试用户并返回用户行（email 用 name 拼装，展示名同名）
 func mustCreateUser(t *testing.T, s *Store, name string) *dbmodel.User {
 	t.Helper()
-	u, err := s.CreateUser(context.Background(), name+"@example.com", name, "hash-"+name)
+	u, err := s.CreateUserWithE2EE(context.Background(), name+"@example.com", name, eid.New(eid.User), testE2EERow(name))
 	if err != nil {
-		t.Fatalf("CreateUser(%s) 错误: %v", name, err)
+		t.Fatalf("CreateUserWithE2EE(%s) 错误: %v", name, err)
 	}
 	return u
 }
 
-// TestCreateUser 验证创建用户、xid 生成与邮箱唯一性
+// testE2EERow 构造结构合法的 user_e2ee 行（store 层不解析密文，仅校验落库）
+func testE2EERow(name string) *dbmodel.UserE2ee {
+	return &dbmodel.UserE2ee{
+		OpaqueRecord:     []byte("record-" + name),
+		OpaqueSuite:      "test-suite",
+		KeyBundle:        []byte("bundle-" + name),
+		KeyBundleNonce:   make([]byte, 12),
+		KeyBundleVersion: 1,
+		RecoveryBundle:   []byte("recovery-" + name),
+		RecoveryNonce:    make([]byte, 12),
+		RecoverySalt:     make([]byte, 16),
+		RecoveryVersion:  1,
+		Ed25519PublicKey: []byte(name),
+		X25519PublicKey:  []byte(name),
+	}
+}
+
+// TestCreateUser 验证创建用户、xid 生成、邮箱唯一性与认证材料落库
 func TestCreateUser(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 
-	u, err := s.CreateUser(ctx, "alice@example.com", "alice", "hash-alice")
+	xid := eid.New(eid.User)
+	u, err := s.CreateUserWithE2EE(ctx, "alice@example.com", "alice", xid, testE2EERow("alice"))
 	if err != nil {
-		t.Fatalf("CreateUser() 错误: %v", err)
+		t.Fatalf("CreateUserWithE2EE() 错误: %v", err)
 	}
 	if u.ID <= 0 {
 		t.Errorf("ID = %d，期望自增主键 > 0", u.ID)
 	}
-	if !eid.Match(u.Xid, eid.User) {
-		t.Errorf("Xid = %q，期望 usr_ 前缀业务主键", u.Xid)
+	if !eid.Match(u.Xid, eid.User) || u.Xid != xid {
+		t.Errorf("Xid = %q，期望预生成值 %q", u.Xid, xid)
 	}
 	if u.Status != StatusNormal {
 		t.Errorf("Status = %d，期望 %d", u.Status, StatusNormal)
@@ -74,9 +92,16 @@ func TestCreateUser(t *testing.T) {
 	if u.CreatedAt.IsZero() || u.UpdatedAt.IsZero() {
 		t.Error("创建/更新时间不应为零值")
 	}
+	e, err := s.GetE2EEByUserID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetE2EEByUserID() 错误: %v", err)
+	}
+	if e.UserXid != u.Xid || string(e.OpaqueRecord) != "record-alice" {
+		t.Errorf("认证材料 = %+v，期望绑定用户并落库 record-alice", e)
+	}
 
 	// 重复邮箱
-	if _, err := s.CreateUser(ctx, "alice@example.com", "alice2", "hash-2"); !errors.Is(err, ErrEmailTaken) {
+	if _, err := s.CreateUserWithE2EE(ctx, "alice@example.com", "alice2", eid.New(eid.User), testE2EERow("alice2")); !errors.Is(err, ErrEmailTaken) {
 		t.Errorf("重复注册错误 = %v，期望 ErrEmailTaken", err)
 	}
 }
@@ -123,31 +148,47 @@ func TestGetUser(t *testing.T) {
 	}
 }
 
-// TestUpdatePassword 验证改密事务：更新哈希 + 删除全部会话
-func TestUpdatePassword(t *testing.T) {
+// TestReplaceE2EE 验证改密事务：替换 record/key bundle + 吊销全部会话 + 恢复码保持不变
+func TestReplaceE2EE(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 	u := mustCreateUser(t, s, "carol")
 	id := u.ID
+	old, err := s.GetE2EEByUserID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetE2EEByUserID() 错误: %v", err)
+	}
 
 	// 两个设备的活跃会话
-	if err := s.UpsertSession(ctx, id, u.Xid, "dev-1", "", "hash-rt-1", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("UpsertSession() 错误: %v", err)
-	}
-	if err := s.UpsertSession(ctx, id, u.Xid, "dev-2", "", "hash-rt-2", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("UpsertSession() 错误: %v", err)
-	}
-
-	if err := s.UpdatePassword(ctx, id, "new-hash"); err != nil {
-		t.Fatalf("UpdatePassword() 错误: %v", err)
+	for i, h := range []string{"hash-rt-1", "hash-rt-2"} {
+		if err := s.UpsertSession(ctx, id, u.Xid, eid.New(eid.Device), "", h, time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("UpsertSession(%d) 错误: %v", i, err)
+		}
 	}
 
-	u, err := s.GetUserByEmail(ctx, "carol@example.com")
+	upd := &E2EEKeyBundleUpdate{
+		RegistrationRecord: []byte("new-record"),
+		OpaqueSuite:        "test-suite",
+		KeyBundle:          []byte("new-bundle"),
+		KeyBundleNonce:     make([]byte, 12),
+		KeyBundleVersion:   2,
+		Ed25519PublicKey:   []byte("carol"),
+		X25519PublicKey:    []byte("carol"),
+	}
+	if err := s.ReplaceE2EE(ctx, id, upd); err != nil {
+		t.Fatalf("ReplaceE2EE() 错误: %v", err)
+	}
+
+	got, err := s.GetE2EEByUserID(ctx, id)
 	if err != nil {
-		t.Fatalf("GetUserByEmail() 错误: %v", err)
+		t.Fatalf("GetE2EEByUserID() 错误: %v", err)
 	}
-	if u.PasswordHash != "new-hash" {
-		t.Errorf("PasswordHash = %q，期望 new-hash", u.PasswordHash)
+	if string(got.OpaqueRecord) != "new-record" || string(got.KeyBundle) != "new-bundle" || got.KeyBundleVersion != 2 {
+		t.Errorf("替换后认证材料 = %+v，期望新 record/bundle", got)
+	}
+	// 恢复码包装保持不变
+	if string(got.RecoveryBundle) != string(old.RecoveryBundle) || string(got.RecoverySalt) != string(old.RecoverySalt) {
+		t.Error("改密不应改变 recovery_bundle / recovery_salt")
 	}
 	for _, h := range []string{"hash-rt-1", "hash-rt-2"} {
 		if _, err := s.GetSessionByTokenHash(ctx, h); !errors.Is(err, ErrSessionNotFound) {
@@ -156,8 +197,8 @@ func TestUpdatePassword(t *testing.T) {
 	}
 
 	// 用户不存在
-	if err := s.UpdatePassword(ctx, 99999, "x"); !errors.Is(err, ErrUserNotFound) {
-		t.Errorf("不存在用户改密错误 = %v，期望 ErrUserNotFound", err)
+	if err := s.ReplaceE2EE(ctx, 99999, upd); !errors.Is(err, ErrE2EENotFound) {
+		t.Errorf("不存在用户改密错误 = %v，期望 ErrE2EENotFound", err)
 	}
 }
 

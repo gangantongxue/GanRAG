@@ -44,11 +44,13 @@ func New(cfg config.Config, conn *grpc.ClientConn, log *slog.Logger) *Server {
 	rl := middleware.NewRateLimiter(cfg.RateLimit)
 	uh := handler.NewUserHandler(conn, log)
 
-	// 公开路由：注册 / 登录 / 刷新。refresh 按设计必须绕过 access 校验（user 架构文档）
+	// 公开路由：OPAQUE 注册/登录多轮 + 刷新。refresh 按设计必须绕过 access 校验（user 架构文档）
 	pub := h.Group("/api/v1/auth")
 	pub.Use(rl.AuthMiddleware())
-	pub.POST("/register", uh.Register)
-	pub.POST("/login", uh.Login)
+	pub.POST("/register/start", uh.RegisterStart)
+	pub.POST("/register/finish", uh.RegisterFinish)
+	pub.POST("/login/start", uh.LoginStart)
+	pub.POST("/login/finish", uh.LoginFinish)
 	pub.POST("/refresh", uh.Refresh)
 	pub.POST("/email-code", uh.SendEmailCode)
 
@@ -57,7 +59,10 @@ func New(cfg config.Config, conn *grpc.ClientConn, log *slog.Logger) *Server {
 	authed.Use(auth.Middleware(cfg.JWT.Secret, cfg.JWT.Issuer))
 	authed.Use(rl.DefaultMiddleware())
 	authed.GET("/users/me", uh.Me)
-	authed.PUT("/users/me/password", uh.UpdatePassword)
+	// 改密三轮：OPAQUE 重新注册，user_xid 由 token 注入
+	authed.POST("/users/me/password/start", uh.ChangePasswordStart)
+	authed.POST("/users/me/password/finish", uh.ChangePasswordFinish)
+	authed.POST("/users/me/password/commit", uh.ChangePasswordCommit)
 
 	return &Server{h: h, addr: cfg.Server.Addr(), log: log}
 }

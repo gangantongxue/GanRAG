@@ -415,8 +415,8 @@
 - OPAQUE 身份绑定：`client_identity = user_xid`，`server_identity = 部署域名/固定服务标识`；两者参与 Envelope/AKE transcript，注册与登录必须一致；身份变更需重新注册。
 - OPRF 种子口径：采用全局 `oprf_seed` + `credential_identifier` 派生每用户 OPRF key（RFC 9807 推荐）；不采用「每用户独立 seed」变体，避免偏离标准实现与枚举风险。
 - 服务端与客户端必须通过 RFC 9807 官方测试向量 + 跨实现互通测试（例如 Go 服务端与浏览器 WASM 客户端）。
-- 候选实现（需原型验证与安全评审，不直接锁版本）：
-  - 服务端：`github.com/bytemare/opaque`（Go，RFC 9807，RFC 作者维护，未独立审计）；
+- 候选实现（服务端已于 2026-12-05 锁定 `github.com/bytemare/opaque v0.18.0`）：
+  - 服务端：`github.com/bytemare/opaque v0.18.0`（Go，RFC 9807，RFC 作者维护，未独立审计）；
   - 客户端：`opaque-ke`（Rust 核心库经 NCC Group 审计）的 WASM 封装，或等价的 RFC 9807 实现；封装层本身仍需评审；
   - 不使用仅实现 draft-07 的库（如 `@cloudflare/opaque-ts`）作为最终实现。
 - 浏览器 WebCrypto 对 X25519/Ed25519 支持不完全一致；不可用时使用审计过的 JS/WASM 曲线库，禁止自研。
@@ -443,11 +443,11 @@
 
 ### 12.3 兼容与迁移
 
-- 现役 `users.password_hash`（bcrypt）与 OPAQUE 目标态冲突，需迁移：
-  - **一次性切换**：确认无生产用户/可清库 → `0006_user_e2ee`（建表）→ 切换完成后 `0007_drop_password_hash`（删列）；
-  - **双栈过渡**：保留可空 `password_hash`，老用户首次登录后强制 OPAQUE 注册，全部迁移后再删列。
+- **已定 2026-12-05：一次性切换**（迁移时 `users` / `sessions` 均为 0 行）——`0006_user_e2ee`（建表）→ `0007_drop_users_password_hash`（删列），无双栈过渡：
+  - **一次性切换**：确认无生产用户/可清库 → `0006_user_e2ee`（建表）→ 切换完成后 `0007_drop_users_password_hash`（删列）；
+  - 双栈过渡（未采用）：保留可空 `password_hash`，老用户首次登录后强制 OPAQUE 注册，全部迁移后再删列。
 - 修改迁移前必须 `task db-status`；已应用迁移禁改，新增 up/down 成对。
-- 旧客户端/旧接口在过渡期保留 `POST /auth/login`（bcrypt），新客户端走 OPAQUE 多轮路由；下线时间由产品定。
+- 无旧前端存量，旧单轮 `Register` / `Login` / `UpdatePassword` RPC 与 HTTP 路由已直接替换为多轮 OPAQUE 接口，不保留 bcrypt 路径。
 - `user_e2ee` 每用户一行；改密/重置原地替换；不做密钥历史表（YAGNI，后续需要再迁移）。
 
 ## 13. 常见误区与禁止事项
@@ -468,7 +468,7 @@
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | P4-0 原型 | Go 服务端 + 浏览器 WASM 客户端跑通 RFC 9807 测试向量与注册/登录 | 双端套件一致；KE1/KE2/KE3 互通；错误密码不签发 token |
-| P4-1 认证与密钥材料 | `user_e2ee` 迁移、OPAQUE RPC/Gateway 路由、Redis 登录态、恢复码注册/重置 | 换设备登录可解密 key bundle；改密不丢历史；恢复码 + 挑战签名重置后可解密旧消息；无恢复码重置明确警告 |
+| P4-1 认证与密钥材料 | **已落地 2026-12-05**：`user_e2ee` 迁移、OPAQUE 注册/登录/改密 RPC、Gateway 多轮路由、Redis 短态、注册时 key bundle + recovery bundle 上传；**待实现**：恢复码重置 | 换设备登录可解密 key bundle ✅；改密不丢历史 ✅；恢复码 + 挑战签名重置（⏳ 待实现）；无恢复码重置明确警告（⏳ 待实现） |
 | P4-2 私聊 MVP | 消息信封、公钥分发、签名、AEAD、seq/防重放、密文存储/转发 | 服务器无明文；篡改/重放被拒；指纹校验可发现公钥替换 |
 | P4-3 前向保密 | Double Ratchet / X3DH 预密钥、会话状态、乱序处理 | 完整前向保密与 PCS；安全评审通过；产品文案准确 |
 
@@ -492,12 +492,12 @@
 | 威胁模型 | **已定 2026-11-01：A —— 服务器可能被入侵/好奇，但不主动修改客户端代码**；恶意前端不在防护范围 |
 | 纯密码恢复 vs 高熵主密钥 | 当前选纯密码恢复（威胁模型 A）；若要求「服务端拿到 DB 也绝不能离线猜中」，改用 Passkey/PRF 或设备密钥 + 恢复码，不能纯密码恢复 |
 | 客户端加密备份 | 可选：导出 OPAQUE record + key bundle/recovery bundle 密文 + 公钥/版本；服务器丢失数据时使用；是否纳入 P4 待定 |
-| 迁移策略 | 一次性切换 vs 双栈过渡；实施前用 `task db-status` 确认数据现状 |
+| 迁移策略 | **已定 2026-12-05：一次性切换**（确认 users/sessions 为空，0006 建表 + 0007 删 `password_hash`） |
 | 恢复码是否强制 | **已定 2026-11-01：采用恢复码方案（B），默认强制生成并确认保存**；是否允许用户跳过仍待产品定，跳过必须明确「重置将丢失历史私聊」 |
 | 公钥信任模型 | 指纹/安全码 TOFU；是否引入密钥透明日志（后续） |
 | 多设备密钥模型 | 共享 key bundle（MVP）vs 每设备独立密钥 + 设备授权（后续） |
 | 消息层前向保密 | **已定 2026-11-01：P4 MVP 用每条消息临时 X25519 + Ed25519 签名（B）；Double Ratchet 作为 P4-3**；若上线前产品要求完整前向保密，再提前 P4-3 |
-| OPAQUE 库最终选型 | 需原型互通、安全评审、许可证与维护状态确认后锁定版本 |
+| OPAQUE 库最终选型 | **已定 2026-12-05：`github.com/bytemare/opaque v0.18.0`**（MIT、RFC 9807 作者维护；`DefaultConfiguration` 与 §11.1 套件一致）；浏览器端待选 `opaque-ke` WASM 封装 |
 | 群聊 | 不在本期；需 sender keys / MLS 等单独设计 |
 
 ## 16. 参考规范

@@ -44,14 +44,19 @@ Hertz 是字节跳动开源的高性能 HTTP 框架，具有以下特点：
 - 失败：HTTP 状态行照常 4xx/5xx（仅作传输语义），`{"code": <业务错误码>, "message": <可展示信息>, "data": null}`，错误细节只写日志
 - 业务错误码 5 位 `HHNNN`（前三位 = HTTP 码，4 开头客户端错误、5 开头服务端错误），前端判别只看 `code`；网关自身错误用兜底码（HTTP 码×100，如 401→`40100`、429→`42900`）
 - 流式路由（文件下载 / SSE）不套信封，内容流直出
+- OPAQUE 报文（`registration_request` / `registration_response` / `ke1` / `ke2` / `ke3` / `registration_record` / 密钥材料）为 `bytes` 字段，JSON 中以 base64 字符串传输；Gateway 只透传，不解析协议内容
 
 | 方法 | 路径 | 认证 | 转发 RPC |
 |------|------|------|----------|
-| POST | `/api/v1/auth/register` | 公开 | UserService.Register |
-| POST | `/api/v1/auth/login` | 公开 | UserService.Login |
+| POST | `/api/v1/auth/register/start` | 公开 | UserService.RegisterStart |
+| POST | `/api/v1/auth/register/finish` | 公开 | UserService.RegisterFinish |
+| POST | `/api/v1/auth/login/start` | 公开 | UserService.LoginStart |
+| POST | `/api/v1/auth/login/finish` | 公开（成功时 Set-Cookie `did`） | UserService.LoginFinish |
 | POST | `/api/v1/auth/refresh` | **绕过 access 校验**（user 架构文档硬性要求） | UserService.Refresh |
-| GET | `/api/v1/users/me` | Bearer access token | UserService.GetUser（id 取自 token） |
-| PUT | `/api/v1/users/me/password` | Bearer access token | UserService.UpdatePassword（user_id 取自 token） |
+| GET | `/api/v1/users/me` | Bearer access token | UserService.GetUser（xid 取自 token） |
+| POST | `/api/v1/users/me/password/start` | Bearer access token | UserService.ChangePasswordStart（xid 取自 token） |
+| POST | `/api/v1/users/me/password/finish` | Bearer access token | UserService.ChangePasswordFinish |
+| POST | `/api/v1/users/me/password/commit` | Bearer access token | UserService.ChangePasswordCommit |
 | GET | `/api/v1/articles/{article_xid}/resource?path=...` | Bearer access token（公开库可匿名） | RepositoryService.GetResource（server-streaming），Gateway 流式回写 HTTP body |
 
 文件资源路由（架构迁移 P1，详见 [service/repository/docs/architecture.md](../../repository/docs/architecture.md)「对象存储与文件访问」）：

@@ -24,16 +24,22 @@ const (
 const (
 	// ---- user 服务（01-29）----
 
+	CodeUserOpaqueMessageInvalid = 40007 // OPAQUE 认证报文不合法（长度/编码/曲线点）
+	CodeUserKeyMaterialInvalid   = 40008 // E2EE 密钥材料字段不合法（长度/版本/公钥编码）
 	CodeUserInvalidCredentials   = 40101 // 邮箱或密码错误（登录防枚举）
 	CodeUserTokenInvalid         = 40102 // refresh token 无效
 	CodeUserTokenExpired         = 40103 // refresh token 已过期
 	CodeUserOldPasswordWrong     = 40104 // 旧密码错误
 	CodeUserAuthFailed           = 40105 // 认证失败
 	CodeUserEmailCodeInvalid     = 40106 // 验证码无效或已过期
+	CodeUserLoginStateInvalid    = 40107 // OPAQUE 登录短态无效或已过期
+	CodeUserChangeTicketInvalid  = 40108 // 改密票据无效或已过期
 	CodeUserNotFound             = 40401 // 用户不存在
 	CodeUserEmailTaken           = 40901 // 邮箱已注册
+	CodeUserRegisterExpired      = 40902 // 注册待定态已过期
 	CodeUserDisabled             = 41201 // 账号已被禁用
 	CodeUserEmailCodeRateLimited = 42901 // 发送过于频繁
+	CodeUserLoginLocked          = 42902 // 登录失败次数过多（邮箱维度退避）
 )
 
 const (

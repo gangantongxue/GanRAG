@@ -50,16 +50,22 @@ GanRAG 的业务错误、业务错误码与状态码转换的**唯一入口**：
 
 | 常量 | 码 | 消息 | 归属 | 声明处 |
 |------|----|------|------|--------|
+| `CodeUserOpaqueMessageInvalid` | `40007` | 认证报文不合法 | user | auth/opaque.go |
+| `CodeUserKeyMaterialInvalid` | `40008` | 密钥材料字段不合法 | user | server/handler.go |
 | `CodeUserInvalidCredentials` | `40101` | 邮箱或密码错误 | user | server/handler.go（登录防枚举覆盖） |
 | `CodeUserTokenInvalid` | `40102` | refresh token 无效 | user | store/store.go、server/handler.go |
 | `CodeUserTokenExpired` | `40103` | refresh token 已过期 | user | server/handler.go |
 | `CodeUserOldPasswordWrong` | `40104` | 旧密码错误 | user | server/handler.go |
 | `CodeUserAuthFailed` | `40105` | 认证失败 | user | server/handler.go |
 | `CodeUserEmailCodeInvalid` | `40106` | 验证码无效或已过期 | user | auth/emailcode.go |
+| `CodeUserLoginStateInvalid` | `40107` | OPAQUE 登录短态无效或已过期 | user | server/login.go |
+| `CodeUserChangeTicketInvalid` | `40108` | 改密票据无效或已过期 | user | server/password.go |
 | `CodeUserNotFound` | `40401` | 用户不存在 | user | store/store.go |
 | `CodeUserEmailTaken` | `40901` | 邮箱已注册 | user | store/store.go |
+| `CodeUserRegisterExpired` | `40902` | 注册待定态已过期 | user | server/register.go |
 | `CodeUserDisabled` | `41201` | 账号已被禁用 | user | server/handler.go |
 | `CodeUserEmailCodeRateLimited` | `42901` | 发送过于频繁，请稍后再试 | user | auth/emailcode.go |
+| `CodeUserLoginLocked` | `42902` | 登录失败次数过多 | user | server/login.go |
 | `CodeRepoDirectoryMoveIntoSelf` | `40030` | 不能移入自身或子孙目录 | repository | store/store.go |
 | `CodeRepoKBNotFound` | `40430` | 知识库不存在 | repository | store/store.go |
 | `CodeRepoDirNotFound` | `40431` | 目录不存在 | repository | store/store.go |

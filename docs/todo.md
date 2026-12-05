@@ -41,7 +41,7 @@
 | 融合数据集 v2（v2.0 唯一数据版本，取消 v2.1）：v1 核心产物归档并标注使用边界；版本化输出（`logs/runs.v2.jsonl`、`processed/v2/`、`cache/v2/`，v3 自动隔离）；修复 self_authored/public/档位优先级/relation_strict/time_fit/字段语义；BM25 + Qwen3-Embedding 向量候选 union；`neutral`/`joint` 两层 tuning 表（social/time/star treatment 一起，λ 默认 0.3/0.3/0.3）+ `tune.py` 联合扫描；QC 200+60×3 + bootstrap CI；复杂图特征仍后置；脚本/命令已交付；v3 接替后不再执行 v2 物化/调参，v2 只保留 `processed/v2/rounds/` 过程记录作 baseline | 2026-10-24 | ✅已完成(2026-12-03) |
 | 复杂图特征消融（二跳、PageRank、Leiden、Jaccard；合成社交层 + 系数扫描，确定安全区间）——**v4 可选**：2026-12-03 决定后置，不阻塞 v3-final 与系统开发 | 2026-10-20 | ⬜待处理 |
 | Node2Vec 社交嵌入探索（时间允许时对比，不阻塞主线）——**v4 可选**：2026-12-03 决定后置 | 2026-10-20 | ⬜待处理 |
-| OPAQUE 认证改造（P4 聊天前置）：注册/登录/改密/重置改 RFC 9807（KE1/KE2/KE3 + `export_key`），新增 `user_e2ee` 表存 OPAQUE record + 加密 key bundle，移除 bcrypt `users.password_hash`，Gateway 多轮 auth 路由 + Redis 登录态；见 [e2ee.md](e2ee.md) | 2026-11-01 | ⬜待处理 |
+| OPAQUE 认证改造（P4 聊天前置）：注册/登录/改密改 RFC 9807（重置/恢复码另见本表条目；KE1/KE2/KE3 + `export_key`），新增 `user_e2ee` 表存 OPAQUE record + 加密 key bundle，移除 bcrypt `users.password_hash`，Gateway 多轮 auth 路由 + Redis 登录态；2026-12-05 已完成注册/登录/改密（不含重置/恢复码，仍见本表恢复码与忘记密码条目）；见 [e2ee.md](e2ee.md) | 2026-11-01 | ✅已完成(2026-12-05) |
 | 浏览器端 E2EE 密钥栈（P4）：OPAQUE 客户端（WASM/TS 标准实现）+ WebCrypto X25519/Ed25519/AES-GCM + 不可导出密钥 + 跨设备密码恢复；先做与服务端 OPAQUE 的 RFC 9807 测试向量互通原型 | 2026-11-01 | ⬜待处理 |
 | 私聊端到端加密（P4）：每条消息临时 X25519 + HKDF + AEAD + Ed25519 签名，密文存储/转发、消息序号/防重放、公钥指纹校验；Double Ratchet 后置，见 [e2ee.md](e2ee.md) | 2026-11-01 | ⬜待处理 |
 | E2EE 重置密码恢复码（P4）：注册时生成一次性展示的恢复码，用 HKDF-SHA-512（高熵恢复码）+ AEAD 包装同一 key bundle；忘记密码时邮箱验证码 + 恢复码恢复，并用 Ed25519 挑战签名证明持有旧 key bundle，保证重置后仍可查看历史消息；同步「忘记密码接口」设计，见 [e2ee.md](e2ee.md) | 2026-11-01 | ⬜待处理 |

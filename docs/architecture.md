@@ -200,7 +200,7 @@ Go 标准库结构化日志 + 日志文件轮转：
 | 文档上传（pdf / docx / html → markitdown） | 📝 设计定稿，代码未实现 | P1.5 | 本文「文档转换」、[product.md](product.md)（「文档上传」） |
 | 向量化按模型存储与检索路由 | 📝 设计定稿，代码未实现 | P1.5 | [service/vector-store/docs/architecture.md](../service/vector-store/docs/architecture.md)（「向量化按模型存储与检索路由」） |
 | chat_sessions.agent / context / context_msg_id 字段 | 🗄 表结构已落地（ai 0001-0005，含 user_xid/kb_xid/context_msg_xid） | P1 | [data-model.md](data-model.md)（「AI 服务实现」） |
-| **端到端加密认证与私聊（OPAQUE RFC 9807 + key bundle）** | 📝 设计定稿，代码未实现（`user_e2ee` 规划表未迁移；现役仍为 bcrypt） | P4（聊天前置） | [e2ee.md](e2ee.md)、[service/user/docs/architecture.md](../service/user/docs/architecture.md)（「端到端加密认证演进」） |
+| **端到端加密认证与私聊（OPAQUE RFC 9807 + key bundle）** | 🔨 实现中（2026-12-05：注册/登录/改密已切换 OPAQUE，`user_e2ee` 已迁移、bcrypt 已移除；恢复码重置、客户端密钥栈与私聊消息层未实现） | P4（聊天前置） | [e2ee.md](e2ee.md)、[service/user/docs/architecture.md](../service/user/docs/architecture.md)（「端到端加密认证演进」） |
 
 ## 决策记录
 
@@ -258,3 +258,4 @@ Go 标准库结构化日志 + 日志文件轮转：
 | 2026-11-02 | **语义重排改由专用重排模型承担**：Qwen3-Reranker-0.6B 插在语义召回之后、时效/star/社交融合之前，输出经候选集内排名化/分位数化为 `semanticScore`；`w_audit` 退出最终公式，Decima-small 仅负责 Agent 选择；禁止最终融合后全局重排 | 4B 在 8GB 显存下不适合在线，0.6B 与 Qwen3-Embedding-0.6B 同族且可在线；后置审查会覆盖社交权重、违反「最终排序由融合公式决定」；Decima `noul` 保留为语义路可选排序器（默认关闭）用于降级/消融 |
 | 2026-11-02 | **新增 Qwen3.5-4B 离线自动调参评分闭环**：固定 rubric（语义/社交序关系/时效/star）+ 校准评分头 + 3~5 次集成打分 + 温度校准；只输出排序质量评分，不输出参数值；贝叶斯优化驱动参数搜索，独立验证集复核 | 降低 LLM 评分噪声与漂移；避免用同一合成信号反向优化权重造成循环论证；复用现有本地 Ollama 部署，不新增在线模型 |
 | 2026-11-02 | **数据集选型/角色/两层测试集方法回到 git 文档**：记录 T2Ranking + DISGCN/Dianping + ChronoQA 主线及两层测试集；融合流水线、下载、脚本、缓存等细节仍在 `datasets/README.md`（不入 git） | 最新方案明确选型与角色表；只记录稳定方法论，细节仍收敛一处，兼顾可追溯与防漂移；覆盖 2026-10-23「不记录数据集名称」口径 |
+| 2026-12-05 | **认证切换 OPAQUE（RFC 9807）落地**：注册/登录两轮 + 改密三轮（Start/Finish/Commit），新增 `user_e2ee` 并删除 `users.password_hash`；库选 `github.com/bytemare/opaque v0.18.0`（Ristretto255-SHA512 + Argon2id，与 [e2ee.md](e2ee.md) §11.1 一致）；注册待定态/登录短态/改密票据入 Redis，伪记录防枚举，同邮箱失败退避 | 服务器全程不见密码与 `export_key`；一次性切换（users/sessions 为空）避免双栈攻击面；长期身份公钥在改密时不可更换，恢复码包装保持不变 |

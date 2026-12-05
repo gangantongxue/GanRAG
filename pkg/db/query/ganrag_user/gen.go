@@ -19,6 +19,7 @@ var (
 	Q          = new(Query)
 	Session    *session
 	User       *user
+	UserE2ee   *userE2ee
 	UserFollow *userFollow
 )
 
@@ -26,6 +27,7 @@ func SetDefault(db *gorm.DB, opts ...gen.DOOption) {
 	*Q = *Use(db, opts...)
 	Session = &Q.Session
 	User = &Q.User
+	UserE2ee = &Q.UserE2ee
 	UserFollow = &Q.UserFollow
 }
 
@@ -34,6 +36,7 @@ func Use(db *gorm.DB, opts ...gen.DOOption) *Query {
 		db:         db,
 		Session:    newSession(db, opts...),
 		User:       newUser(db, opts...),
+		UserE2ee:   newUserE2ee(db, opts...),
 		UserFollow: newUserFollow(db, opts...),
 	}
 }
@@ -43,6 +46,7 @@ type Query struct {
 
 	Session    session
 	User       user
+	UserE2ee   userE2ee
 	UserFollow userFollow
 }
 
@@ -55,6 +59,7 @@ func (q *Query) clone(db *gorm.DB) *Query {
 		db:         db,
 		Session:    q.Session.clone(db),
 		User:       q.User.clone(db),
+		UserE2ee:   q.UserE2ee.clone(db),
 		UserFollow: q.UserFollow.clone(db),
 	}
 }
@@ -72,6 +77,7 @@ func (q *Query) ReplaceDB(db *gorm.DB) *Query {
 		db:         db,
 		Session:    q.Session.replaceDB(db),
 		User:       q.User.replaceDB(db),
+		UserE2ee:   q.UserE2ee.replaceDB(db),
 		UserFollow: q.UserFollow.replaceDB(db),
 	}
 }
@@ -79,6 +85,7 @@ func (q *Query) ReplaceDB(db *gorm.DB) *Query {
 type queryCtx struct {
 	Session    *sessionDo
 	User       *userDo
+	UserE2ee   *userE2eeDo
 	UserFollow *userFollowDo
 }
 
@@ -86,6 +93,7 @@ func (q *Query) WithContext(ctx context.Context) *queryCtx {
 	return &queryCtx{
 		Session:    q.Session.WithContext(ctx),
 		User:       q.User.WithContext(ctx),
+		UserE2ee:   q.UserE2ee.WithContext(ctx),
 		UserFollow: q.UserFollow.WithContext(ctx),
 	}
 }

@@ -41,6 +41,14 @@ jwt:
   access_ttl: "15m"
   refresh_ttl: "168h"     # 7 天
 
+opaque:
+  # 必填：base64(ServerKeyMaterial.Encode())，用 `go run ./cmd/keygen` 生成后写入
+  # 仓库根 .env 的 GANRAG_OPAQUE_KEY_MATERIAL（含服务端私钥 + 公钥 + OPRF 全局种子 + 身份）。
+  # 该值长期稳定：轮换会导致所有用户 Envelope 失效（需重新注册）。
+  key_material: ""
+  server_identity: "ganrag-user"   # 服务端身份，参与 AKE transcript
+  suite: "ristretto255-sha512-argon2id-v1"  # 套件标识，注册/登录必须一致
+
 log:
   output: "both"          # console | file | both
   level: "info"           # debug | info | warn | error

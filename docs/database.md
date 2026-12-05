@@ -33,7 +33,6 @@ CREATE TABLE users (
   xid           VARCHAR(32)      NOT NULL,             -- 业务主键 <前缀>_<xid>（pkg/eid），对外标识
   email         VARCHAR(254) NOT NULL,              -- 登录标识（登录/找回密码）
   username      VARCHAR(64)  NOT NULL DEFAULT '',   -- 展示名，可重复、可不填
-  password_hash VARCHAR(100) NOT NULL,              -- bcrypt 结果
   status        TINYINT      NOT NULL DEFAULT 1,    -- 1 正常 0 禁用
   created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -48,8 +47,8 @@ CREATE TABLE users (
 | id | BIGINT UNSIGNED | 自增主键，仅内部与逻辑引用使用 |
 | xid | VARCHAR(32) | 对外业务主键（<前缀>_<xid>，pkg/eid） |
 | email | VARCHAR(254) | 登录标识，唯一；注册/找回密码走邮箱验证码 |
+| （无密码列） | — | 认证走 OPAQUE RFC 9807，服务器不保存密码/哈希（2026-12-05，见 [e2ee.md](e2ee.md)） |
 | username | VARCHAR(64) | 展示名，可重复、可不填，无唯一约束 |
-| password_hash | VARCHAR(100) | bcrypt（现役；OPAQUE 改造后移除，见 [e2ee.md](e2ee.md) `FIX-027`） |
 | status | TINYINT | 1 正常 / 0 禁用（禁用后登录与 refresh 拒绝） |
 | created_at / updated_at | DATETIME | 自动维护 |
 
@@ -59,61 +58,41 @@ CREATE TABLE users (
 | uk_users_xid | (xid) | 对外标识唯一 |
 | uk_users_email | (email) | 登录点查、注册查重 |
 
-## user_e2ee E2EE 密钥材料（规划，未迁移）
+## user_e2ee OPAQUE 认证记录与 E2EE 密钥材料
 
-> OPAQUE 认证改造的目标表，随 `0006+` 迁移新增；当前库中不存在，不能直接 `task db-gen`。设计见 [e2ee.md](e2ee.md)。
+> 2026-12-05 随 OPAQUE 认证改造落地（迁移 `0006_user_e2ee`）；每用户一行，服务器只存密文与公开材料。设计见 [e2ee.md](e2ee.md)。
 
 ```sql
 CREATE TABLE user_e2ee (
-  id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  user_id                BIGINT UNSIGNED NOT NULL,       -- 逻辑引用 users.id（同服务）
-  user_xid               VARCHAR(32)     NOT NULL,       -- users.xid 全串（同服务冗余）
-  credential_id          VARCHAR(64)     NOT NULL,       -- OPAQUE credential_identifier（= user_xid）
-  opaque_suite           VARCHAR(32)     NOT NULL,       -- 如 ristretto255-SHA512
-  opaque_record          VARBINARY(512)  NOT NULL,       -- RFC 9807 RegistrationRecord 序列化
-  key_bundle_version     SMALLINT UNSIGNED NOT NULL,
-  key_bundle_nonce       VARBINARY(12)   NOT NULL,       -- AES-GCM nonce
-  key_bundle             VARBINARY(512)  NOT NULL,       -- export_key 派生 KEK 加密的 Ed25519/X25519 私钥包
-  recovery_version       SMALLINT UNSIGNED NOT NULL,
-  recovery_salt          VARBINARY(16)   NOT NULL,
-  recovery_nonce         VARBINARY(12)   NOT NULL,
-  recovery_bundle        VARBINARY(512)  NOT NULL,       -- 恢复码派生 KEK 加密的同一 key bundle
-  ed25519_public_key     VARBINARY(32)   NOT NULL,
-  x25519_public_key      VARBINARY(32)   NOT NULL,
-  created_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id            BIGINT UNSIGNED NOT NULL,       -- 逻辑引用 users.id（同服务）
+  user_xid           VARCHAR(32)     NOT NULL,       -- users.xid 全串（同服务冗余）
+  opaque_record      VARBINARY(512)  NOT NULL,       -- RFC 9807 RegistrationRecord 序列化
+  opaque_suite       VARCHAR(64)     NOT NULL,       -- 套件标识（注册/登录必须一致）
+  key_bundle         VARBINARY(256)  NOT NULL,       -- export_key 派生 KEK 加密的私钥包
+  key_bundle_nonce   VARBINARY(12)   NOT NULL,
+  key_bundle_version SMALLINT UNSIGNED NOT NULL,
+  recovery_bundle    VARBINARY(256)  NOT NULL,       -- 恢复码派生 KEK 加密的同一 key bundle
+  recovery_nonce     VARBINARY(12)   NOT NULL,
+  recovery_salt      VARBINARY(16)   NOT NULL,
+  recovery_version   SMALLINT UNSIGNED NOT NULL,
+  ed25519_public_key VARBINARY(32)   NOT NULL,
+  x25519_public_key  VARBINARY(32)   NOT NULL,
+  created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_user_e2ee_user (user_id),
-  UNIQUE KEY uk_user_e2ee_credential (credential_id)
+  UNIQUE KEY uk_user_e2ee_user_id (user_id),
+  UNIQUE KEY uk_user_e2ee_user_xid (user_xid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| id | BIGINT UNSIGNED | 自增主键，仅内部使用 |
-| user_id | BIGINT UNSIGNED | 逻辑引用 `users.id`（同服务） |
-| user_xid | VARCHAR(32) | 用户 `usr_<xid>` 全串（同服务冗余） |
-| credential_id | VARCHAR(64) | OPAQUE `credential_identifier`，当前等于 `user_xid`；用于派生每用户 OPRF 密钥 |
-| opaque_suite | VARCHAR(32) | OPAQUE ciphersuite 标识，客户端/服务端必须一致 |
-| opaque_record | VARBINARY(512) | RFC 9807 `RegistrationRecord` 序列化（`client_public_key` + `masking_key` + `Envelope`） |
-| key_bundle_version | SMALLINT UNSIGNED | key bundle 明文格式版本，参与 AAD |
-| key_bundle_nonce | VARBINARY(12) | AES-256-GCM nonce，每次改密/重置重新生成 |
-| key_bundle | VARBINARY(512) | `export_key` 派生 KEK 加密的 Ed25519/X25519 私钥包；服务端不可解密 |
-| recovery_version | SMALLINT UNSIGNED | 恢复码包装格式版本，参与 AAD |
-| recovery_salt | VARBINARY(16) | 恢复码 HKDF salt，随机生成 |
-| recovery_nonce | VARBINARY(12) | 恢复码 AEAD nonce |
-| recovery_bundle | VARBINARY(512) | 恢复码派生 KEK 加密的同一 key bundle；服务端不可解密 |
-| ed25519_public_key | VARBINARY(32) | 长期签名公钥（聊天身份） |
-| x25519_public_key | VARBINARY(32) | 长期协商公钥（聊天身份） |
-| created_at / updated_at | DATETIME | 自动维护 |
-
-| 索引 | 列 | 用途 |
-|------|----|------|
-| PRIMARY | id | 主键（内部） |
-| uk_user_e2ee_user | (user_id) | 每用户一行、登录点查 |
-| uk_user_e2ee_credential | (credential_id) | OPAQUE 凭证标识唯一、防重复注册 |
-
-语义：每用户一行；改密/重置原地替换 `opaque_record` / `key_bundle*` / `recovery_*`，不保留密钥历史；恢复码默认强制生成（若允许跳过，`recovery_*` 改 NULL 并在 UI 警告）；公钥由 User 服务提供给聊天对端，客户端解密 key bundle 后必须校验公钥一致。该表不对外展示，不设业务主键 `xid`，以 `user_id` / `user_xid` 定位。
+| opaque_record | VARBINARY(512) | OPAQUE RegistrationRecord（客户端公钥 + masking key + Envelope），服务端不解析内容 |
+| opaque_suite | VARCHAR(64) | 套件标识；登录时与配置比对，不一致拒绝 |
+| key_bundle / recovery_bundle | VARBINARY(256) | 均为客户端加密密文，服务端无法解密 |
+| key_bundle_version / recovery_version | SMALLINT UNSIGNED | 密文格式版本；未知版本拒绝 |
+| ed25519_public_key / x25519_public_key | VARBINARY(32) | 长期身份公钥（公开材料） |
 
 ## sessions 登录会话
 

@@ -95,8 +95,18 @@ func run() error {
 	log.Info("Redis 初始化完成", "host", cfg.Redis.Host, "port", cfg.Redis.Port)
 
 	// 6. 初始化 gRPC 服务
+	// OPAQUE 密钥材料缺失/损坏直接拒绝启动（认证链路无降级路径）
+	op, err := auth.NewOpaque(auth.OpaqueOptions{
+		KeyMaterial:    cfg.Opaque.KeyMaterial,
+		ServerIdentity: cfg.Opaque.ServerIdentity,
+		Suite:          cfg.Opaque.Suite,
+	})
+	if err != nil {
+		log.Error("初始化 OPAQUE 失败", "err", err)
+		return err
+	}
 	st := store.New(gdb)
-	srv, err := server.New(cfg.Server, st, cfg.JWT, auth.NewEmailCode(rdb), auth.NewMailer(cfg.Mail, log), log)
+	srv, err := server.New(cfg.Server, st, cfg.JWT, auth.NewEmailCode(rdb), auth.NewMailer(cfg.Mail, log), op, rdb, log)
 	if err != nil {
 		log.Error("初始化 gRPC 服务失败", "err", err)
 		return err

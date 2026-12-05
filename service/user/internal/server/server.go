@@ -14,6 +14,8 @@ import (
 	"github.com/gangantongxue/GanRAG/service/user/internal/auth"
 	"github.com/gangantongxue/GanRAG/service/user/internal/config"
 	"github.com/gangantongxue/GanRAG/service/user/internal/store"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // Server 封装 gRPC 服务端及其监听器
@@ -33,19 +35,22 @@ type Server struct {
 //   - jwt: JWT 签发配置
 //   - codes: 邮箱验证码组件（Redis）
 //   - mailer: 验证码邮件发送通道
+//   - opaque: OPAQUE 服务端封装
+//   - rdb: Redis 客户端（认证短态）
 //   - log: 日志实例
 //
 // 返回：
 //   - *Server: 服务端实例
 //   - error: 监听失败时返回错误
-func New(cfg config.ServerConfig, st *store.Store, jwt config.JWTConfig, codes *auth.EmailCode, mailer *auth.Mailer, log *slog.Logger) (*Server, error) {
+func New(cfg config.ServerConfig, st *store.Store, jwt config.JWTConfig, codes *auth.EmailCode,
+	mailer *auth.Mailer, opaque *auth.Opaque, rdb *redis.Client, log *slog.Logger) (*Server, error) {
 	lis, err := net.Listen("tcp", cfg.Addr())
 	if err != nil {
 		return nil, fmt.Errorf("监听 %s 失败: %w", cfg.Addr(), err)
 	}
 
 	grpcServer := grpc.NewServer()
-	userv1.RegisterUserServiceServer(grpcServer, NewHandler(st, jwt, codes, mailer, log))
+	userv1.RegisterUserServiceServer(grpcServer, NewHandler(st, jwt, codes, mailer, opaque, rdb, log))
 
 	// 健康检查：供负载均衡/编排系统探测服务状态
 	healthServer := health.NewServer()

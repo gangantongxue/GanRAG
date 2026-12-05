@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"log/slog"
 	"net"
@@ -32,32 +33,65 @@ const (
 type fakeUserServer struct {
 	userv1.UnimplementedUserServiceServer
 
-	registerErr error                   // Register 返回的错误（nil 表示成功）
-	getUserErr  error                   // GetUser 返回的错误
-	gotRegister *userv1.RegisterRequest // 收到的 Register 请求
-	gotGetUser  *userv1.GetUserRequest  // 收到的 GetUser 请求（断言用户 xid 注入）
-	gotUpdate   *userv1.UpdatePasswordRequest
-	gotLogin    *userv1.LoginRequest // 收到的 Login 请求（断言设备 ID / device_info 合并）
+	registerErr error                              // RegisterStart 返回的错误（nil 表示成功）
+	getUserErr  error                              // GetUser 返回的错误
+	gotRegister *userv1.RegisterStartRequest       // 收到的 RegisterStart 请求
+	gotGetUser  *userv1.GetUserRequest             // 收到的 GetUser 请求（断言用户 xid 注入）
+	gotChange   *userv1.ChangePasswordStartRequest // 收到的改密第一轮请求
+	gotLogin    *userv1.LoginFinishRequest         // 收到的 LoginFinish 请求（断言设备 ID / device_info 合并）
 }
 
-func (f *fakeUserServer) Register(ctx context.Context, req *userv1.RegisterRequest) (*userv1.RegisterResponse, error) {
+func (f *fakeUserServer) RegisterStart(ctx context.Context, req *userv1.RegisterStartRequest) (*userv1.RegisterStartResponse, error) {
 	f.gotRegister = req
 	if f.registerErr != nil {
 		return nil, f.registerErr
 	}
-	return &userv1.RegisterResponse{User: &userv1.User{Xid: "usr_fake", Email: req.Email, Username: req.Username}}, nil
+	return &userv1.RegisterStartResponse{
+		RegistrationId:       "reg-1",
+		RegistrationResponse: []byte("reg-resp"),
+		ClientIdentity:       "usr_fake",
+		ServerIdentity:       "ganrag-user",
+		OpaqueSuite:          "suite",
+	}, nil
 }
 
-func (f *fakeUserServer) Login(ctx context.Context, req *userv1.LoginRequest) (*userv1.LoginResponse, error) {
+func (f *fakeUserServer) RegisterFinish(ctx context.Context, req *userv1.RegisterFinishRequest) (*userv1.RegisterFinishResponse, error) {
+	return &userv1.RegisterFinishResponse{User: &userv1.User{Xid: "usr_fake"}}, nil
+}
+
+func (f *fakeUserServer) LoginStart(ctx context.Context, req *userv1.LoginStartRequest) (*userv1.LoginStartResponse, error) {
+	return &userv1.LoginStartResponse{
+		LoginId: "login-1", Ke2: []byte("ke2"),
+		ClientIdentity: "usr_fake", ServerIdentity: "ganrag-user", OpaqueSuite: "suite",
+	}, nil
+}
+
+func (f *fakeUserServer) LoginFinish(ctx context.Context, req *userv1.LoginFinishRequest) (*userv1.LoginFinishResponse, error) {
 	f.gotLogin = req
-	return &userv1.LoginResponse{
-		User:            &userv1.User{Xid: "usr_fake", Email: req.Email},
+	return &userv1.LoginFinishResponse{
+		User:            &userv1.User{Xid: "usr_fake"},
 		AccessToken:     "access",
 		RefreshToken:    "refresh",
 		AccessExpiresIn: 900,
 		// 回填生效设备码（模拟 user 服务权威生成/核对后的返回）
 		DeviceId: req.DeviceId,
 	}, nil
+}
+
+func (f *fakeUserServer) ChangePasswordStart(ctx context.Context, req *userv1.ChangePasswordStartRequest) (*userv1.ChangePasswordStartResponse, error) {
+	f.gotChange = req
+	return &userv1.ChangePasswordStartResponse{
+		ChangeId: "change-1", Ke2: []byte("ke2"),
+		ClientIdentity: req.UserXid, ServerIdentity: "ganrag-user", OpaqueSuite: "suite",
+	}, nil
+}
+
+func (f *fakeUserServer) ChangePasswordFinish(ctx context.Context, req *userv1.ChangePasswordFinishRequest) (*userv1.ChangePasswordFinishResponse, error) {
+	return &userv1.ChangePasswordFinishResponse{RegistrationResponse: []byte("reg-resp")}, nil
+}
+
+func (f *fakeUserServer) ChangePasswordCommit(ctx context.Context, req *userv1.ChangePasswordCommitRequest) (*userv1.ChangePasswordCommitResponse, error) {
+	return &userv1.ChangePasswordCommitResponse{}, nil
 }
 
 func (f *fakeUserServer) Refresh(ctx context.Context, req *userv1.RefreshRequest) (*userv1.RefreshResponse, error) {
@@ -72,24 +106,10 @@ func (f *fakeUserServer) GetUser(ctx context.Context, req *userv1.GetUserRequest
 	return &userv1.GetUserResponse{User: &userv1.User{Xid: req.Xid, Email: "alice@example.com"}}, nil
 }
 
-func (f *fakeUserServer) UpdatePassword(ctx context.Context, req *userv1.UpdatePasswordRequest) (*userv1.UpdatePasswordResponse, error) {
-	f.gotUpdate = req
-	return &userv1.UpdatePasswordResponse{}, nil
-}
-
 // newTestGateway 通过 bufconn 启动假 user 服务，并用真实 server.New 构造完整网关
-//
-// 参数：
-//   - t: 测试上下文
-//   - fake: 假 user 服务实例（用于断言下游收到的请求）
-//
-// 返回：
-//   - *route.Engine: 可直接用于 ut.PerformRequest 的路由引擎
-//   - *fakeUserServer: 原样返回 fake，便于链式赋值
 func newTestGateway(t *testing.T, fake *fakeUserServer) (*route.Engine, *fakeUserServer) {
 	t.Helper()
 
-	// 启动假 user 服务（bufconn 免真实端口）
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	userv1.RegisterUserServiceServer(grpcServer, fake)
@@ -143,31 +163,34 @@ func jsonBody(s string) *ut.Body {
 	return &ut.Body{Body: strings.NewReader(s), Len: len(s)}
 }
 
-// TestRegister_Success 验证注册成功时 protojson 直出（200 + 用户 JSON）
-func TestRegister_Success(t *testing.T) {
+// b64 OPAQUE 报文的 base64 编码（protojson 的 bytes 字段）
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// TestRegisterStart_Success 验证注册第一轮成功时 protojson 直出（200 + 注册响应）
+func TestRegisterStart_Success(t *testing.T) {
 	engine, fake := newTestGateway(t, &fakeUserServer{})
-	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register",
-		jsonBody(`{"email":"alice@example.com","code":"123456","password":"password123","username":"alice"}`),
+	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register/start",
+		jsonBody(`{"email":"alice@example.com","code":"123456","username":"alice","registration_request":"`+b64([]byte("reg-req"))+`"}`),
 		ut.Header{Key: "Content-Type", Value: "application/json"})
 
 	if w.Code != 200 {
 		t.Fatalf("状态码 = %d，期望 200（body: %s）", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `"email":"alice@example.com"`) {
-		t.Errorf("响应体应包含邮箱: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), `"registrationId":"reg-1"`) {
+		t.Errorf("响应体应包含 registrationId: %s", w.Body.String())
 	}
-	if fake.gotRegister == nil || fake.gotRegister.Email != "alice@example.com" || fake.gotRegister.Code != "123456" {
+	if fake.gotRegister == nil || fake.gotRegister.Email != "alice@example.com" || string(fake.gotRegister.RegistrationRequest) != "reg-req" {
 		t.Errorf("下游未收到正确的注册请求: %+v", fake.gotRegister)
 	}
 }
 
-// TestRegister_已存在映射409 验证 gRPC AlreadyExists → HTTP 409 统一错误体
-func TestRegister_已存在映射409(t *testing.T) {
+// TestRegisterStart_已存在映射409 验证 gRPC AlreadyExists → HTTP 409 统一错误体
+func TestRegisterStart_已存在映射409(t *testing.T) {
 	engine, _ := newTestGateway(t, &fakeUserServer{
 		registerErr: status.Error(codes.AlreadyExists, "邮箱已注册"),
 	})
-	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register",
-		jsonBody(`{"email":"alice@example.com","code":"123456","password":"password123"}`),
+	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register/start",
+		jsonBody(`{"email":"alice@example.com","code":"123456","registration_request":"`+b64([]byte("reg-req"))+`"}`),
 		ut.Header{Key: "Content-Type", Value: "application/json"})
 
 	if w.Code != 409 {
@@ -179,10 +202,10 @@ func TestRegister_已存在映射409(t *testing.T) {
 	}
 }
 
-// TestRegister_非法请求体返回400 验证非 JSON 请求体被拒绝
-func TestRegister_非法请求体返回400(t *testing.T) {
+// TestRegisterStart_非法请求体返回400 验证非 JSON 请求体被拒绝
+func TestRegisterStart_非法请求体返回400(t *testing.T) {
 	engine, _ := newTestGateway(t, &fakeUserServer{})
-	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register",
+	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/register/start",
 		jsonBody(`not-json`),
 		ut.Header{Key: "Content-Type", Value: "application/json"})
 
@@ -207,12 +230,15 @@ func TestRefresh_绕过验签(t *testing.T) {
 	}
 }
 
-// TestLogin_设备ID 验证设备 ID 取值优先级（请求体 > did cookie > 下游生成）与 did cookie 回填
-func TestLogin_设备ID(t *testing.T) {
+// TestLoginFinish_设备ID 验证设备 ID 取值优先级（请求体 > did cookie > 下游生成）与 did cookie 回填
+func TestLoginFinish_设备ID(t *testing.T) {
 	// 请求体 device_id 优先于 cookie，登录成功 Set-Cookie did= 回填
 	engine, fake := newTestGateway(t, &fakeUserServer{})
-	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/login",
-		jsonBody(`{"email":"alice@example.com","password":"password123","device_id":"web_body"}`),
+	body := func(extra string) string {
+		return `{"login_id":"login-1","ke3":"` + b64([]byte("ke3")) + `"` + extra + `}`
+	}
+	w := ut.PerformRequest(engine, "POST", "/api/v1/auth/login/finish",
+		jsonBody(body(`,"device_id":"web_body"`)),
 		ut.Header{Key: "Content-Type", Value: "application/json"},
 		ut.Header{Key: "Cookie", Value: "did=web_cookie"})
 	if w.Code != 200 {
@@ -226,8 +252,8 @@ func TestLogin_设备ID(t *testing.T) {
 	}
 
 	// 请求体缺失时回落 did cookie
-	w = ut.PerformRequest(engine, "POST", "/api/v1/auth/login",
-		jsonBody(`{"email":"alice@example.com","password":"password123"}`),
+	w = ut.PerformRequest(engine, "POST", "/api/v1/auth/login/finish",
+		jsonBody(body("")),
 		ut.Header{Key: "Content-Type", Value: "application/json"},
 		ut.Header{Key: "Cookie", Value: "did=web_cookie"})
 	if fake.gotLogin.GetDeviceId() != "web_cookie" {
@@ -235,8 +261,8 @@ func TestLogin_设备ID(t *testing.T) {
 	}
 
 	// 两者皆缺：留空交 user 服务生成；device_info 缺省取 User-Agent
-	w = ut.PerformRequest(engine, "POST", "/api/v1/auth/login",
-		jsonBody(`{"email":"alice@example.com","password":"password123"}`),
+	w = ut.PerformRequest(engine, "POST", "/api/v1/auth/login/finish",
+		jsonBody(body("")),
 		ut.Header{Key: "Content-Type", Value: "application/json"},
 		ut.Header{Key: "User-Agent", Value: "test-agent/1.0"})
 	if fake.gotLogin.GetDeviceId() != "" {
@@ -291,22 +317,33 @@ func TestMe_下游404映射(t *testing.T) {
 	}
 }
 
-// TestUpdatePassword_注入用户xid 验证改密时用户 xid 由 token 注入、不信任请求体
-func TestUpdatePassword_注入用户xid(t *testing.T) {
+// TestChangePasswordStart_注入用户xid 验证改密时用户 xid 由 token 注入、不信任请求体
+func TestChangePasswordStart_注入用户xid(t *testing.T) {
 	userXID := eid.New(eid.User)
 	engine, fake := newTestGateway(t, &fakeUserServer{})
-	w := ut.PerformRequest(engine, "PUT", "/api/v1/users/me/password",
-		jsonBody(`{"old_password":"old-pass-1","new_password":"new-pass-1"}`),
+	w := ut.PerformRequest(engine, "POST", "/api/v1/users/me/password/start",
+		jsonBody(`{"ke1":"`+b64([]byte("ke1"))+`"}`),
 		ut.Header{Key: "Authorization", Value: "Bearer " + issueToken(t, userXID)},
 		ut.Header{Key: "Content-Type", Value: "application/json"})
 
 	if w.Code != 200 {
 		t.Fatalf("状态码 = %d，期望 200（body: %s）", w.Code, w.Body.String())
 	}
-	if fake.gotUpdate == nil || fake.gotUpdate.UserXid != userXID {
-		t.Errorf("下游收到的用户 xid = %+v，期望 %s", fake.gotUpdate, userXID)
+	if fake.gotChange == nil || fake.gotChange.UserXid != userXID {
+		t.Errorf("下游收到的用户 xid = %+v，期望 %s", fake.gotChange, userXID)
 	}
-	if fake.gotUpdate.GetOldPassword() != "old-pass-1" {
-		t.Errorf("下游收到的旧密码 = %q，期望 old-pass-1", fake.gotUpdate.GetOldPassword())
+	if string(fake.gotChange.GetKe1()) != "ke1" {
+		t.Errorf("下游收到的 ke1 = %q，期望透传", fake.gotChange.GetKe1())
+	}
+}
+
+// TestChangePasswordStart_未认证返回401 验证改密路由受 access token 保护
+func TestChangePasswordStart_未认证返回401(t *testing.T) {
+	engine, _ := newTestGateway(t, &fakeUserServer{})
+	w := ut.PerformRequest(engine, "POST", "/api/v1/users/me/password/start",
+		jsonBody(`{"ke1":"`+b64([]byte("ke1"))+`"}`),
+		ut.Header{Key: "Content-Type", Value: "application/json"})
+	if w.Code != 401 {
+		t.Errorf("状态码 = %d，期望 401", w.Code)
 	}
 }

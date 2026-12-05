@@ -52,17 +52,23 @@ task stop
 
 ```bash
 go test ./... -count=1                 # bufconn gRPC 接口测试（真实协议 + SQLite，无需外部依赖）
-./scripts/e2e.sh                       # 真实环境冒烟：真实 MySQL + 真实配置 + TCP，全接口 32 条断言
+./scripts/e2e.sh                       # 真实环境冒烟：注册/登录/刷新/改密全链路（OPAQUE）
 ```
 
-`e2e.sh` 前置：`task infra` 启动 MySQL、仓库根 `.env` 已配置、已安装 grpcurl；
-脚本自行编译并启动服务（50051 端口需空闲），结束自动停止并清理 `e2e_*` 测试用户。
+`e2e.sh` 前置：`task infra` 启动 MySQL/Redis、仓库根 `.env` 已配置
+（含 `GANRAG_OPAQUE_KEY_MATERIAL`，缺失时先 `go run ./cmd/keygen` 生成）、已安装 grpcurl；
+脚本自行编译并启动服务（50051 端口需空闲），结束自动停止。
+测试账号使用 `e2e_<时间戳>@example.com`，不自动清理（便于排查）。
 
 ## 本地调试（grpcurl）
 
 ```bash
-go run ./cmd/server          # 在本目录启动（需 MySQL 已就绪）
-grpcurl -plaintext -d '{"username":"demo","password":"password123"}' \
-  localhost:50051 user.v1.UserService/Register
+go run ./cmd/keygen > /dev/null   # 首次：生成 OPAQUE 密钥材料，写入根 .env 的 GANRAG_OPAQUE_KEY_MATERIAL
+go run ./cmd/server               # 在本目录启动（需 MySQL/Redis 已就绪）
+grpcurl -plaintext -d '{"email":"demo@example.com","scene":"register"}' \
+  localhost:50051 user.v1.UserService/SendEmailCode
 grpcurl -plaintext localhost:50051 list   # 查看服务列表（已开反射）
 ```
+
+> 注册/登录/改密是 OPAQUE 多轮流程，需客户端计算协议报文，无法用单条 grpcurl 完成；
+> 真实环境联调用 `./scripts/e2e.sh`，协议级单测见 `go test ./internal/server/`。

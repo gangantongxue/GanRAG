@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"net"
-	"slices"
 	"sync"
 	"testing"
 
@@ -21,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	userv1 "github.com/gangantongxue/GanRAG/api/gen/user/v1"
+	dbmodel "github.com/gangantongxue/GanRAG/pkg/db/model/ganrag_user"
 	"github.com/gangantongxue/GanRAG/pkg/eid"
 	"github.com/gangantongxue/GanRAG/service/user/internal/auth"
 )
@@ -79,30 +79,25 @@ func newE2EClient(t *testing.T) (userv1.UserServiceClient, healthv1.HealthClient
 }
 
 // e2eRegister 走完整 RPC 注册（先经 handler 取邮箱验证码）
-func e2eRegister(t *testing.T, client userv1.UserServiceClient, h *Handler, mr *miniredis.Miniredis, email, password string) *userv1.User {
+func e2eRegister(t *testing.T, g grpcFlow, h *Handler, mr *miniredis.Miniredis, email, password string) (*userv1.User, *userv1.E2EEKeyBundle) {
 	t.Helper()
 	code := mustIssueCode(t, h, mr, auth.SceneRegister, email)
-	resp, err := client.Register(t.Context(), &userv1.RegisterRequest{
-		Email: email, Code: code, Password: password,
-	})
-	if err != nil {
-		t.Fatalf("Register(%s) 错误: %v", email, err)
-	}
-	return resp.User
+	return newOpaqueTester(t).register(t, t.Context(), g, email, code, "", password)
 }
 
 // TestUserServiceEndToEnd 全接口端到端测试（走完整 gRPC 协议）
 //
-// 覆盖 5 个 RPC 的成功链路与契约错误码：
-// 注册（邮箱+验证码）-> 参数/邮箱查重 -> 登录（防账号枚举）-> 查询用户 ->
+// 覆盖 OPAQUE 注册/登录/改密全链路与契约错误码：
+// 注册（验证码 + 两轮）-> 参数/邮箱查重 -> 登录（防账号枚举）-> 查询用户 ->
 // 刷新轮换（旧 token 复用按无效拒绝）-> 改密（会话全删、旧密码作废）-> 禁用拒绝。
 func TestUserServiceEndToEnd(t *testing.T) {
 	client, _, _, db, h, mr := newE2EClient(t)
 	ctx := t.Context()
+	g := grpcFlow{c: client}
+	o := newOpaqueTester(t)
 
 	// ---- Register ----
-	// 正常注册：xid 对外、状态正常、时间戳非零
-	reg := e2eRegister(t, client, h, mr, "lifecycle@example.com", "password123")
+	reg, kb := e2eRegister(t, g, h, mr, "lifecycle@example.com", "password123")
 	xid := reg.Xid
 	if !eid.Match(xid, eid.User) || reg.Email != "lifecycle@example.com" {
 		t.Fatalf("注册返回用户不符: %+v", reg)
@@ -110,39 +105,51 @@ func TestUserServiceEndToEnd(t *testing.T) {
 	if reg.Status != 1 || reg.CreatedAtUnix <= 0 || reg.UpdatedAtUnix <= 0 {
 		t.Errorf("status/时间戳不符: %+v", reg)
 	}
+	if len(kb.KeyBundle) == 0 {
+		t.Error("注册应落库密钥材料")
+	}
 
 	// 缺验证码先被拒（防枚举：未持码无法触达邮箱查重）
-	_, err := client.Register(ctx, &userv1.RegisterRequest{Email: "lifecycle@example.com", Password: "password123"})
+	_, err := client.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "lifecycle@example.com", RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.Unauthenticated, "e2e 缺验证码")
 
 	// 邮箱查重与非法参数（错误码需穿过 protobuf status 序列化保持不变）
 	code := mustIssueCode(t, h, mr, auth.SceneRegister, "lifecycle@example.com")
-	_, err = client.Register(ctx, &userv1.RegisterRequest{Email: "lifecycle@example.com", Code: code, Password: "password123"})
+	_, err = client.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "lifecycle@example.com", Code: code, RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.AlreadyExists, "e2e 重复邮箱")
-	for _, r := range []*userv1.RegisterRequest{
-		{Email: "bad-email", Code: "123456", Password: "password123"}, // 非法邮箱
-		{Email: "x@example.com", Code: "123456", Password: "short1"},  // 密码过短
-	} {
-		_, err := client.Register(ctx, r)
-		assertCode(t, err, codes.InvalidArgument, "e2e 非法注册参数")
-	}
+	_, err = client.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "bad-email", Code: "123456", RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
+	assertCode(t, err, codes.InvalidArgument, "e2e 非法邮箱")
 
 	// ---- Login：防账号枚举 ----
-	_, err = client.Login(ctx, &userv1.LoginRequest{Email: "ghost@example.com", Password: "password123"})
-	assertCode(t, err, codes.Unauthenticated, "e2e 用户不存在")
-	ghostMsg := status.Convert(err).Message()
-	_, err = client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "wrong-pass-1"})
-	assertCode(t, err, codes.Unauthenticated, "e2e 密码错误")
+	ghostStart, err := client.LoginStart(ctx, &userv1.LoginStartRequest{
+		Email: "ghost@example.com", Ke1: genKE1(t, o, "password123"),
+	})
+	if err != nil {
+		t.Fatalf("伪记录 LoginStart() 错误: %v", err)
+	}
+	_, ghostErr := client.LoginFinish(ctx, &userv1.LoginFinishRequest{LoginId: ghostStart.LoginId, Ke3: randBytes(t, 64)})
+	assertCode(t, ghostErr, codes.Unauthenticated, "e2e 用户不存在")
+	realStart, err := client.LoginStart(ctx, &userv1.LoginStartRequest{
+		Email: "lifecycle@example.com", Ke1: genKE1(t, o, "password123"),
+	})
+	if err != nil {
+		t.Fatalf("LoginStart() 错误: %v", err)
+	}
+	_, realErr := client.LoginFinish(ctx, &userv1.LoginFinishRequest{LoginId: realStart.LoginId, Ke3: randBytes(t, 64)})
+	assertCode(t, realErr, codes.Unauthenticated, "e2e 密码错误")
 	// 两种失败必须返回完全相同的消息，否则泄露「邮箱是否已注册」
-	if got := status.Convert(err).Message(); got != ghostMsg {
-		t.Errorf("防枚举失败：用户不存在消息 %q != 密码错误消息 %q", ghostMsg, got)
+	if got := status.Convert(realErr).Message(); got != status.Convert(ghostErr).Message() {
+		t.Errorf("防枚举失败：用户不存在消息 %q != 密码错误消息 %q", status.Convert(ghostErr).Message(), got)
 	}
 
 	// ---- Login 成功：双 token 契约 ----
-	login, err := client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "password123"})
-	if err != nil {
-		t.Fatalf("Login() 错误: %v", err)
-	}
+	login := o.mustLogin(t, g, "lifecycle@example.com", "password123")
 	if login.AccessToken == "" || login.RefreshToken == "" {
 		t.Fatal("登录应返回 access 与 refresh token")
 	}
@@ -196,39 +203,47 @@ func TestUserServiceEndToEnd(t *testing.T) {
 	_, err = client.Refresh(ctx, &userv1.RefreshRequest{RefreshToken: ""})
 	assertCode(t, err, codes.InvalidArgument, "e2e 空 refresh token")
 
-	// ---- UpdatePassword ----
-	login2, err := client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "password123"})
-	if err != nil {
-		t.Fatalf("重新登录错误: %v", err)
-	}
-	_, err = client.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: "", OldPassword: "password123", NewPassword: "new-pass-456"})
+	// ---- ChangePassword ----
+	login2 := o.mustLogin(t, g, "lifecycle@example.com", "password123")
+	_, err = client.ChangePasswordStart(ctx, &userv1.ChangePasswordStartRequest{UserXid: "", Ke1: genKE1(t, o, "password123")})
 	assertCode(t, err, codes.InvalidArgument, "e2e 缺少 user_xid")
-	_, err = client.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: xid, OldPassword: "password123", NewPassword: "short"})
-	assertCode(t, err, codes.InvalidArgument, "e2e 新密码过短")
-	_, err = client.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: xid, OldPassword: "wrong-pass-1", NewPassword: "new-pass-456"})
-	assertCode(t, err, codes.Unauthenticated, "e2e 旧密码错误")
+	_, err = client.ChangePasswordCommit(ctx, &userv1.ChangePasswordCommitRequest{
+		UserXid: xid, ChangeId: "ghost", RegistrationRecord: randBytes(t, 64),
+		KeyBundle: newTestKeyBundle(t, newTestIdentity(t)),
+	})
+	assertCode(t, err, codes.Unauthenticated, "e2e 票据不存在")
 
-	if _, err := client.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{
-		UserXid: xid, OldPassword: "password123", NewPassword: "new-pass-456",
-	}); err != nil {
-		t.Fatalf("UpdatePassword() 错误: %v", err)
+	// 旧密码错误：客户端本地失败
+	if err := o.changePassword(t, g, xid, "wrong-pass-1", "new-pass-456", newTestIdentity(t)); err == nil {
+		t.Error("e2e 旧密码错误应失败")
+	}
+
+	// 正常改密（沿用注册时的长期身份公钥）
+	var row dbmodel.UserE2ee
+	if err := db.Where("user_xid = ?", xid).First(&row).Error; err != nil {
+		t.Fatalf("查询 user_e2ee 失败: %v", err)
+	}
+	id := testIdentity{Ed25519PublicKey: row.Ed25519PublicKey, X25519PublicKey: row.X25519PublicKey}
+	if err := o.changePassword(t, g, xid, "password123", "new-pass-456", id); err != nil {
+		t.Fatalf("ChangePassword() 错误: %v", err)
 	}
 	// 改密后该用户全部会话删除
 	_, err = client.Refresh(ctx, &userv1.RefreshRequest{RefreshToken: login2.RefreshToken})
 	assertCode(t, err, codes.Unauthenticated, "e2e 改密后的旧 refresh")
 	// 旧密码作废、新密码可登录
-	_, err = client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "password123"})
-	assertCode(t, err, codes.Unauthenticated, "e2e 旧密码登录")
-	login3, err := client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "new-pass-456"})
-	if err != nil {
-		t.Fatalf("新密码登录错误: %v", err)
+	if _, err := o.login(g, "lifecycle@example.com", "password123", "", ""); err == nil {
+		t.Error("e2e 旧密码不应再能登录")
+	}
+	login3 := o.mustLogin(t, g, "lifecycle@example.com", "new-pass-456")
+	if login3.User.Xid != xid {
+		t.Errorf("新密码登录返回用户 = %+v", login3.User)
 	}
 
 	// ---- 禁用账号：登录与刷新均拒绝 ----
 	if err := db.Exec("UPDATE users SET status = 0 WHERE xid = ?", xid).Error; err != nil {
 		t.Fatalf("禁用用户失败: %v", err)
 	}
-	_, err = client.Login(ctx, &userv1.LoginRequest{Email: "lifecycle@example.com", Password: "new-pass-456"})
+	_, err = o.login(g, "lifecycle@example.com", "new-pass-456", "", "")
 	assertCode(t, err, codes.FailedPrecondition, "e2e 禁用账号登录")
 	_, err = client.Refresh(ctx, &userv1.RefreshRequest{RefreshToken: login3.RefreshToken})
 	assertCode(t, err, codes.FailedPrecondition, "e2e 禁用账号刷新")
@@ -269,7 +284,14 @@ func TestHealthAndReflection(t *testing.T) {
 		services = append(services, svc.GetName())
 	}
 	for _, want := range []string{"user.v1.UserService", "grpc.health.v1.Health"} {
-		if !slices.Contains(services, want) {
+		found := false
+		for _, got := range services {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
 			t.Errorf("反射服务列表缺少 %s，实际: %v", want, services)
 		}
 	}
@@ -282,12 +304,11 @@ func TestHealthAndReflection(t *testing.T) {
 func TestConcurrentRefresh(t *testing.T) {
 	client, _, _, _, h, mr := newE2EClient(t)
 	ctx := t.Context()
+	g := grpcFlow{c: client}
+	o := newOpaqueTester(t)
 
-	e2eRegister(t, client, h, mr, "race@example.com", "password123")
-	login, err := client.Login(ctx, &userv1.LoginRequest{Email: "race@example.com", Password: "password123"})
-	if err != nil {
-		t.Fatalf("Login() 错误: %v", err)
-	}
+	e2eRegister(t, g, h, mr, "race@example.com", "password123")
+	login := o.mustLogin(t, g, "race@example.com", "password123")
 
 	const workers = 4
 	errs := make([]error, workers)

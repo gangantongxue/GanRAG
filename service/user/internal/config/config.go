@@ -22,8 +22,29 @@ type Config struct {
 	Redis    redispkg.Config `mapstructure:"redis"`    // Redis 配置（邮箱验证码等，pkg/redis 统一定义与校验）
 	JWT      JWTConfig       `mapstructure:"jwt"`      // JWT 签发配置
 	Mail     MailConfig      `mapstructure:"mail"`     // 验证码邮件通道（SMTP）
+	Opaque   OpaqueConfig    `mapstructure:"opaque"`   // OPAQUE 认证服务端配置
 	Log      LogConfig       `mapstructure:"log"`      // 日志配置
 }
+
+// OpaqueConfig OPAQUE（RFC 9807）服务端配置
+//
+// 密钥材料由 `go run ./cmd/keygen` 生成，单值携带服务端私钥、公钥、OPRF 全局种子
+// 与身份（见 docs/e2ee.md §5.2）。轮换密钥材料会导致所有用户 Envelope 失效（需重新注册），
+// 因此该值必须长期稳定、只在本地 .env / 密钥管理中保存。
+type OpaqueConfig struct {
+	KeyMaterial    string `mapstructure:"key_material"`    // 必填：base64(ServerKeyMaterial.Encode())
+	ServerIdentity string `mapstructure:"server_identity"` // 服务端身份（参与 AKE transcript），默认 ganrag-user
+	Suite          string `mapstructure:"suite"`           // 套件标识，注册与登录必须一致，默认见 DefaultOpaqueSuite
+}
+
+// DefaultOpaqueSuite OPAQUE 套件标识默认值
+//
+// 与 bytemare/opaque 的 DefaultConfiguration 对应：Ristretto255-SHA512 + HKDF/HMAC/SHA-512 + Argon2id。
+// 套件变更属于破坏性变更（旧 Envelope 不可用），必须同时升级客户端并重新注册。
+const DefaultOpaqueSuite = "ristretto255-sha512-argon2id-v1"
+
+// DefaultOpaqueServerIdentity OPAQUE 服务端身份默认值
+const DefaultOpaqueServerIdentity = "ganrag-user"
 
 // ServerConfig gRPC 服务配置
 type ServerConfig struct {
@@ -105,6 +126,21 @@ func (c *Config) Validate() error {
 	}
 	if c.JWT.RefreshTTL <= 0 {
 		return fmt.Errorf("jwt.refresh_ttl 必须为正时长: %s", c.JWT.RefreshTTL)
+	}
+
+	// OPAQUE：密钥材料必填（缺失即拒绝启动，避免以空种子运行）；身份与套件补默认值。
+	// base64 解码与密钥材料结构校验在 auth.NewOpaque 完成（避免 config 依赖协议库）。
+	if c.Opaque.KeyMaterial == "" {
+		return fmt.Errorf("opaque.key_material 不能为空（用 go run ./cmd/keygen 生成后写入 GANRAG_OPAQUE_KEY_MATERIAL）")
+	}
+	if c.Opaque.ServerIdentity == "" {
+		c.Opaque.ServerIdentity = DefaultOpaqueServerIdentity
+	}
+	if c.Opaque.Suite == "" {
+		c.Opaque.Suite = DefaultOpaqueSuite
+	}
+	if c.Opaque.Suite != DefaultOpaqueSuite {
+		return fmt.Errorf("opaque.suite 不支持的套件 %q（当前仅支持 %s）", c.Opaque.Suite, DefaultOpaqueSuite)
 	}
 
 	// 日志配置的转换过程即校验过程

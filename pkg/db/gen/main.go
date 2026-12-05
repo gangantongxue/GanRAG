@@ -37,7 +37,7 @@ type schemaSpec struct {
 var schemata = []schemaSpec{
 	// ganrag_user：users/sessions/user_follows 全量生成（refresh_tokens 已随迁移基线删除，
 	// 旧 refresh_tokens.gen.go 残留文件须手动删除，gen 不清理不再生成的旧文件）
-	{DBName: "ganrag_user", Tables: []string{"users", "sessions", "user_follows"}},
+	{DBName: "ganrag_user", Tables: []string{"users", "sessions", "user_follows", "user_e2ee"}},
 	{DBName: "ganrag_repository", Tables: []string{"knowledge_bases", "directories", "articles", "attachments", "kb_user_relations"}},
 	{DBName: "ganrag_ai", Tables: []string{"chat_sessions", "chat_messages", "chat_message_parts"}},
 	// ganrag_common：跨服务共享基础设施表（失败任务/异步 outbox），业务服务通过 pkg/asynctask 访问

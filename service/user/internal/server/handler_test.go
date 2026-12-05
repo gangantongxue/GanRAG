@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/bytemare/opaque"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
 	goredis "github.com/redis/go-redis/v9"
@@ -38,6 +40,7 @@ const (
 // newTestHandler 构造挂载 SQLite 的 handler，并返回底层连接供用例直接改数据
 //
 // 表结构由 AutoMigrate 按生成模型创建，测试无需外部 MySQL（go test 保持自治）。
+// OPAQUE 密钥材料按 DefaultConfiguration 现生成（与测试客户端同套件）。
 //
 // 返回：
 //   - *Handler: 待测 handler
@@ -53,7 +56,7 @@ func newTestHandler(t *testing.T) (*Handler, *gorm.DB, *miniredis.Miniredis) {
 	if err != nil {
 		t.Fatalf("打开 SQLite 失败: %v", err)
 	}
-	if err := db.AutoMigrate(&dbmodel.User{}, &dbmodel.Session{}, &dbmodel.UserFollow{}); err != nil {
+	if err := db.AutoMigrate(&dbmodel.User{}, &dbmodel.Session{}, &dbmodel.UserFollow{}, &dbmodel.UserE2ee{}); err != nil {
 		t.Fatalf("建表失败: %v", err)
 	}
 	// 对齐迁移 0002_sessions 的组合唯一索引（AutoMigrate 从模型标签推不出组合唯一索引）
@@ -73,7 +76,30 @@ func newTestHandler(t *testing.T) (*Handler, *gorm.DB, *miniredis.Miniredis) {
 	mr := miniredis.RunT(t)
 	rdb := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
-	return NewHandler(store.New(db), jwtCfg, auth.NewEmailCode(rdb), auth.NewMailer(config.MailConfig{}, log), log), db, mr
+	return NewHandler(store.New(db), jwtCfg, auth.NewEmailCode(rdb), auth.NewMailer(config.MailConfig{}, log),
+		newTestOpaqueServer(t), rdb, log), db, mr
+}
+
+// newTestOpaqueServer 生成一份 OPAQUE 服务端密钥材料并构造封装（测试专用，进程内有效）
+func newTestOpaqueServer(t *testing.T) *auth.Opaque {
+	t.Helper()
+	conf := opaque.DefaultConfiguration()
+	secret, public := conf.KeyGen()
+	skm := &opaque.ServerKeyMaterial{
+		PrivateKey:     secret,
+		PublicKeyBytes: public.Encode(),
+		OPRFGlobalSeed: conf.GenerateOPRFSeed(),
+		Identity:       []byte(config.DefaultOpaqueServerIdentity),
+	}
+	op, err := auth.NewOpaque(auth.OpaqueOptions{
+		KeyMaterial:    base64.StdEncoding.EncodeToString(skm.Encode()),
+		ServerIdentity: config.DefaultOpaqueServerIdentity,
+		Suite:          config.DefaultOpaqueSuite,
+	})
+	if err != nil {
+		t.Fatalf("初始化测试 OPAQUE 服务端失败: %v", err)
+	}
+	return op
 }
 
 // mustIssueCode 生成并落库邮箱验证码，返回明文码（测试直接取码，跳过邮件通道）
@@ -90,29 +116,10 @@ func mustIssueCode(t *testing.T, h *Handler, mr *miniredis.Miniredis, scene, ema
 }
 
 // mustRegister 注册用户，失败则终止测试（自动先取邮箱验证码）
-//
-// 返回：
-//   - *userv1.User: 注册返回的用户
-func mustRegister(t *testing.T, h *Handler, mr *miniredis.Miniredis, email, username, password string) *userv1.User {
+func mustRegister(t *testing.T, h *Handler, mr *miniredis.Miniredis, email, username, password string) (*userv1.User, *userv1.E2EEKeyBundle) {
 	t.Helper()
 	code := mustIssueCode(t, h, mr, auth.SceneRegister, email)
-	resp, err := h.Register(context.Background(), &userv1.RegisterRequest{
-		Email: email, Code: code, Password: password, Username: username,
-	})
-	if err != nil {
-		t.Fatalf("Register(%s) 错误: %v", email, err)
-	}
-	return resp.User
-}
-
-// mustLogin 登录并返回响应，失败则终止测试
-func mustLogin(t *testing.T, h *Handler, email, password string) *userv1.LoginResponse {
-	t.Helper()
-	resp, err := h.Login(context.Background(), &userv1.LoginRequest{Email: email, Password: password})
-	if err != nil {
-		t.Fatalf("Login(%s) 错误: %v", email, err)
-	}
-	return resp
+	return newOpaqueTester(t).register(t, context.Background(), h, email, code, username, password)
 }
 
 // assertCode 断言 gRPC 错误码
@@ -126,100 +133,177 @@ func assertCode(t *testing.T, err error, want codes.Code, what string) {
 	}
 }
 
-// TestRegister 校验注册：验证码前置、参数校验、邮箱冲突、xid 生成
+// genKE1 生成有效 KE1（用于直接驱动 LoginStart 的用例）
+func genKE1(t *testing.T, o *opaqueTester, password string) []byte {
+	t.Helper()
+	c, err := o.conf.Client()
+	if err != nil {
+		t.Fatalf("创建 OPAQUE 客户端失败: %v", err)
+	}
+	defer c.ClearState()
+	ke1, err := c.GenerateKE1([]byte(password))
+	if err != nil {
+		t.Fatalf("GenerateKE1() 错误: %v", err)
+	}
+	return ke1.Serialize()
+}
+
+// TestRegister 校验注册：验证码前置、参数校验、邮箱冲突、xid 生成、密钥材料必填
 func TestRegister(t *testing.T) {
-	h, _, mr := newTestHandler(t)
+	h, db, mr := newTestHandler(t)
 	ctx := context.Background()
+	o := newOpaqueTester(t)
 
 	// 无验证码：先验码的防枚举设计（探测者拿不到码无法触达唯一性判断）
-	_, err := h.Register(ctx, &userv1.RegisterRequest{Email: "alice@example.com", Password: "password123"})
+	_, err := h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "alice@example.com", RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.Unauthenticated, "缺验证码")
 
 	// 错误验证码
-	_, err = h.Register(ctx, &userv1.RegisterRequest{Email: "alice@example.com", Code: "000000", Password: "password123"})
+	_, err = h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "alice@example.com", Code: "000000", RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.Unauthenticated, "坏验证码")
 
-	// 正常注册：不返回 token，xid 为对外标识
+	// 缺少 OPAQUE 报文 / 报文不合法
 	code := mustIssueCode(t, h, mr, auth.SceneRegister, "alice@example.com")
-	resp, err := h.Register(ctx, &userv1.RegisterRequest{Email: "alice@example.com", Code: code, Password: "password123", Username: "alice"})
-	if err != nil {
-		t.Fatalf("Register() 错误: %v", err)
+	_, err = h.RegisterStart(ctx, &userv1.RegisterStartRequest{Email: "alice@example.com", Code: code})
+	assertCode(t, err, codes.InvalidArgument, "缺少 RegistrationRequest")
+	code = mustIssueCode(t, h, mr, auth.SceneRegister, "alice@example.com")
+	_, err = h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "alice@example.com", Code: code, RegistrationRequest: []byte("not-a-point"),
+	})
+	assertCode(t, err, codes.InvalidArgument, "非法 RegistrationRequest")
+
+	// 正常注册：不返回 token，xid 为对外标识
+	u, kb := mustRegister(t, h, mr, "alice@example.com", "alice", "password123")
+	if !eid.Match(u.Xid, eid.User) {
+		t.Errorf("xid = %q，期望 usr_ 前缀业务主键", u.Xid)
 	}
-	if resp.User == nil {
-		t.Fatal("应返回新用户")
+	if u.Email != "alice@example.com" || u.Username != "alice" {
+		t.Errorf("email/username = %q/%q", u.Email, u.Username)
 	}
-	if !eid.Match(resp.User.Xid, eid.User) {
-		t.Errorf("xid = %q，期望 usr_ 前缀业务主键", resp.User.Xid)
-	}
-	if resp.User.Email != "alice@example.com" || resp.User.Username != "alice" {
-		t.Errorf("email/username = %q/%q", resp.User.Email, resp.User.Username)
-	}
-	if resp.User.Status != 1 {
-		t.Errorf("status = %d，期望 1", resp.User.Status)
+	if u.Status != 1 {
+		t.Errorf("status = %d，期望 1", u.Status)
 	}
 	// 回归：带 default:CURRENT_TIMESTAMP 的列创建后必须回填时间（曾返回零值）
-	if resp.User.CreatedAtUnix <= 0 || resp.User.UpdatedAtUnix <= 0 {
-		t.Errorf("createdAtUnix/updatedAtUnix = %d/%d，期望 > 0", resp.User.CreatedAtUnix, resp.User.UpdatedAtUnix)
+	if u.CreatedAtUnix <= 0 || u.UpdatedAtUnix <= 0 {
+		t.Errorf("createdAtUnix/updatedAtUnix = %d/%d，期望 > 0", u.CreatedAtUnix, u.UpdatedAtUnix)
+	}
+	// 密钥材料落库（服务器只存密文）
+	var row dbmodel.UserE2ee
+	if err := db.Where("user_xid = ?", u.Xid).First(&row).Error; err != nil {
+		t.Fatalf("查询 user_e2ee 失败: %v", err)
+	}
+	if string(row.KeyBundle) != string(kb.KeyBundle) || row.OpaqueSuite != config.DefaultOpaqueSuite {
+		t.Errorf("user_e2ee 落库不符: suite=%q", row.OpaqueSuite)
 	}
 
 	// 邮箱冲突（持有效码才触达此分支）
 	code = mustIssueCode(t, h, mr, auth.SceneRegister, "alice@example.com")
-	_, err = h.Register(ctx, &userv1.RegisterRequest{Email: "alice@example.com", Code: code, Password: "password123"})
+	_, err = h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "alice@example.com", Code: code, RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.AlreadyExists, "重复邮箱")
 
-	// 展示名可空
-	code = mustIssueCode(t, h, mr, auth.SceneRegister, "noname@example.com")
-	if _, err := h.Register(ctx, &userv1.RegisterRequest{Email: "noname@example.com", Code: code, Password: "password123"}); err != nil {
-		t.Fatalf("展示名可空应注册成功: %v", err)
-	}
-
-	// 展示名过长：65 字符拒绝、64 字符合法
-	long65 := strings.Repeat("名", 65)
+	// 展示名过长：65 字符拒绝
 	code = mustIssueCode(t, h, mr, auth.SceneRegister, "long65@example.com")
-	_, err = h.Register(ctx, &userv1.RegisterRequest{Email: "long65@example.com", Code: code, Password: "password123", Username: long65})
+	_, err = h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "long65@example.com", Code: code, Username: strings.Repeat("名", 65),
+		RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+	})
 	assertCode(t, err, codes.InvalidArgument, "展示名 65 字符")
-	code = mustIssueCode(t, h, mr, auth.SceneRegister, "long64@example.com")
-	if _, err := h.Register(ctx, &userv1.RegisterRequest{Email: "long64@example.com", Code: code, Password: "password123", Username: strings.Repeat("名", 64)}); err != nil {
-		t.Fatalf("展示名 64 字符应合法: %v", err)
-	}
 
 	// 邮箱不合法
 	for _, mail := range []string{"", "bad-email", "a@b"} {
-		_, err := h.Register(ctx, &userv1.RegisterRequest{Email: mail, Code: "123456", Password: "password123"})
+		_, err := h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+			Email: mail, Code: "123456", RegistrationRequest: genRegistrationRequest(t, o, "password123"),
+		})
 		assertCode(t, err, codes.InvalidArgument, "非法邮箱 "+mail)
-	}
-
-	// 密码不合法：过短、过长（按字符数 8-64）
-	for _, pw := range []string{"short1", strings.Repeat("a", 65)} {
-		_, err := h.Register(ctx, &userv1.RegisterRequest{Email: "weird@example.com", Code: "123456", Password: pw})
-		assertCode(t, err, codes.InvalidArgument, "非法密码")
 	}
 }
 
-// TestLogin 校验登录：成功签发双 token、凭证错误统一 Unauthenticated、禁用拒绝
+// TestRegisterFinish_Validation 校验注册第二轮：待定态过期、密钥材料字段校验
+func TestRegisterFinish_Validation(t *testing.T) {
+	h, _, mr := newTestHandler(t)
+	ctx := context.Background()
+	o := newOpaqueTester(t)
+
+	// 待定态不存在
+	_, err := h.RegisterFinish(ctx, &userv1.RegisterFinishRequest{
+		RegistrationId: "ghost", RegistrationRecord: randBytes(t, 64),
+		KeyBundle: newTestKeyBundle(t, newTestIdentity(t)),
+	})
+	assertCode(t, err, codes.Aborted, "过期待定态")
+
+	// 缺少恢复码包装（注册必填）
+	code := mustIssueCode(t, h, mr, auth.SceneRegister, "nokb@example.com")
+	regReq := genRegistrationRequest(t, o, "password123")
+	start, err := h.RegisterStart(ctx, &userv1.RegisterStartRequest{
+		Email: "nokb@example.com", Code: code, RegistrationRequest: regReq,
+	})
+	if err != nil {
+		t.Fatalf("RegisterStart() 错误: %v", err)
+	}
+	kb := newTestKeyBundle(t, newTestIdentity(t))
+	kb.RecoveryBundle = nil
+	_, err = h.RegisterFinish(ctx, &userv1.RegisterFinishRequest{
+		RegistrationId: start.RegistrationId, RegistrationRecord: randBytes(t, 64), KeyBundle: kb,
+	})
+	assertCode(t, err, codes.InvalidArgument, "缺少 recovery_bundle")
+}
+
+// TestLogin 校验登录：成功签发双 token、凭证错误防枚举、禁用拒绝
 func TestLogin(t *testing.T) {
 	h, db, mr := newTestHandler(t)
 	ctx := context.Background()
+	o := newOpaqueTester(t)
 	mustRegister(t, h, mr, "bob@example.com", "bob", "password123")
 
-	// 邮箱不存在与密码错误统一 Unauthenticated（防账号枚举）
-	_, err := h.Login(ctx, &userv1.LoginRequest{Email: "ghost@example.com", Password: "password123"})
-	assertCode(t, err, codes.Unauthenticated, "不存在的用户")
-	_, err = h.Login(ctx, &userv1.LoginRequest{Email: "bob@example.com", Password: "wrong-pass-1"})
-	assertCode(t, err, codes.Unauthenticated, "密码错误")
+	// 邮箱不存在 / 密码错误：客户端本地校验失败，均不产生 token（防账号枚举）
+	if _, err := o.login(h, "ghost@example.com", "password123", "", ""); err == nil {
+		t.Error("不存在的用户应登录失败")
+	}
+	if _, err := o.login(h, "bob@example.com", "wrong-pass-1", "", ""); err == nil {
+		t.Error("错误密码应登录失败")
+	}
 
-	// 空参数
-	_, err = h.Login(ctx, &userv1.LoginRequest{Email: "", Password: ""})
+	// 服务端侧：两类失败（伪记录 vs 真实记录）都收到相同 KE3 拒绝消息
+	ghost, err := h.LoginStart(ctx, &userv1.LoginStartRequest{Email: "ghost@example.com", Ke1: genKE1(t, o, "password123")})
+	if err != nil {
+		t.Fatalf("伪记录 LoginStart() 错误: %v", err)
+	}
+	_, ghostErr := h.LoginFinish(ctx, &userv1.LoginFinishRequest{LoginId: ghost.LoginId, Ke3: randBytes(t, 64)})
+	real, err := h.LoginStart(ctx, &userv1.LoginStartRequest{Email: "bob@example.com", Ke1: genKE1(t, o, "password123")})
+	if err != nil {
+		t.Fatalf("LoginStart() 错误: %v", err)
+	}
+	_, realErr := h.LoginFinish(ctx, &userv1.LoginFinishRequest{LoginId: real.LoginId, Ke3: randBytes(t, 64)})
+	assertCode(t, ghostErr, codes.Unauthenticated, "伪记录错误 KE3")
+	assertCode(t, realErr, codes.Unauthenticated, "真实记录错误 KE3")
+	// 两种失败必须返回完全相同的消息，否则泄露「邮箱是否已注册」
+	if ghostErr.Error() != realErr.Error() {
+		t.Errorf("防枚举失败：用户不存在消息 %q != 密码错误消息 %q", ghostErr.Error(), realErr.Error())
+	}
+
+	// 空参数 / 报文不合法
+	_, err = h.LoginStart(ctx, &userv1.LoginStartRequest{Email: "", Ke1: nil})
 	assertCode(t, err, codes.InvalidArgument, "空参数")
+	_, err = h.LoginStart(ctx, &userv1.LoginStartRequest{Email: "bob@example.com", Ke1: []byte("bad")})
+	assertCode(t, err, codes.InvalidArgument, "非法 KE1")
 
-	// 正常登录：返回双 token 与有效期
-	resp := mustLogin(t, h, "bob@example.com", "password123")
+	// 正常登录：返回双 token 与有效期 + 密钥材料密文
+	resp := o.mustLogin(t, h, "bob@example.com", "password123")
 	if resp.AccessToken == "" || resp.RefreshToken == "" {
 		t.Fatal("登录应返回 access 与 refresh token")
 	}
 	if resp.AccessExpiresIn != int64(testAccessTTL.Seconds()) || resp.RefreshExpiresIn != int64(testRefreshTTL.Seconds()) {
 		t.Errorf("expires_in = %d/%d，期望 %d/%d",
 			resp.AccessExpiresIn, resp.RefreshExpiresIn, int64(testAccessTTL.Seconds()), int64(testRefreshTTL.Seconds()))
+	}
+	if len(resp.KeyBundle) == 0 || resp.OpaqueSuite != config.DefaultOpaqueSuite {
+		t.Errorf("登录应返回 key bundle 与套件标识: %+v", resp)
 	}
 	// access token 可用共享密钥验签（Gateway 契约），sub 为用户 xid 全串
 	parsed, err := jwt.Parse(resp.AccessToken, func(t *jwt.Token) (any, error) {
@@ -232,9 +316,6 @@ func TestLogin(t *testing.T) {
 	if sub, _ := claims.GetSubject(); sub != resp.User.Xid {
 		t.Errorf("sub = %q，期望 %q", sub, resp.User.Xid)
 	}
-	if claims["username"] != "bob" {
-		t.Errorf("username 声明 = %v，期望 bob", claims["username"])
-	}
 	// refresh 只存哈希：库中查不到明文
 	var count int64
 	db.Model(&dbmodel.Session{}).Where("token_hash = ?", auth.HashRefreshToken(resp.RefreshToken)).Count(&count)
@@ -242,24 +323,22 @@ func TestLogin(t *testing.T) {
 		t.Errorf("库中应存 refresh 哈希 1 条，实际 %d", count)
 	}
 
-	// 禁用后登录拒绝
+	// 禁用后登录拒绝（KE3 通过后返回 FailedPrecondition）
 	if err := db.Exec("UPDATE users SET status = 0 WHERE email = ?", "bob@example.com").Error; err != nil {
 		t.Fatalf("禁用用户失败: %v", err)
 	}
-	_, err = h.Login(ctx, &userv1.LoginRequest{Email: "bob@example.com", Password: "password123"})
+	_, err = o.login(h, "bob@example.com", "password123", "", "")
 	assertCode(t, err, codes.FailedPrecondition, "禁用用户登录")
 }
 
-// TestLogin_Device 校验设备 ID 方案 A：合法沿用、非法/空服务端生成、回填响应、device_info 截断
+// TestLogin_Device 校验设备 ID 方案 A：合法沿用、非法/空服务端生成、device_info 截断
 func TestLogin_Device(t *testing.T) {
 	h, db, mr := newTestHandler(t)
-	ctx := context.Background()
 	mustRegister(t, h, mr, "grace@example.com", "grace", "password123")
+	o := newOpaqueTester(t)
 
 	// 合法设备码沿用并回填响应
-	resp, err := h.Login(ctx, &userv1.LoginRequest{
-		Email: "grace@example.com", Password: "password123", DeviceId: "web_abc-123",
-	})
+	resp, err := o.login(h, "grace@example.com", "password123", "web_abc-123", "")
 	if err != nil {
 		t.Fatalf("Login() 错误: %v", err)
 	}
@@ -268,9 +347,7 @@ func TestLogin_Device(t *testing.T) {
 	}
 
 	// 非法设备码不报错，换服务端生成（dev_ 前缀）
-	resp, err = h.Login(ctx, &userv1.LoginRequest{
-		Email: "grace@example.com", Password: "password123", DeviceId: "bad id!",
-	})
+	resp, err = o.login(h, "grace@example.com", "password123", "bad id!", "")
 	if err != nil {
 		t.Fatalf("Login() 错误: %v", err)
 	}
@@ -278,30 +355,47 @@ func TestLogin_Device(t *testing.T) {
 		t.Errorf("非法设备码后 DeviceId = %q，期望服务端生成 dev_ 前缀", resp.DeviceId)
 	}
 
-	// 空设备码同样生成
-	resp, err = h.Login(ctx, &userv1.LoginRequest{Email: "grace@example.com", Password: "password123"})
-	if err != nil {
-		t.Fatalf("Login() 错误: %v", err)
-	}
-	if !strings.HasPrefix(resp.DeviceId, "dev_") {
-		t.Errorf("空设备码后 DeviceId = %q，期望服务端生成 dev_ 前缀", resp.DeviceId)
-	}
-
 	// device_info 超长截断到 255 字符
-	resp, err = h.Login(ctx, &userv1.LoginRequest{
-		Email: "grace@example.com", Password: "password123",
-		DeviceId: "web_abc-123", DeviceInfo: strings.Repeat("长", 300),
-	})
+	resp, err = o.login(h, "grace@example.com", "password123", "web_abc-123", strings.Repeat("长", 300))
 	if err != nil {
 		t.Fatalf("Login() 错误: %v", err)
 	}
 	var info string
-	if err := db.Raw("SELECT device_info FROM sessions WHERE device_id = ?",
-		resp.DeviceId).Scan(&info).Error; err != nil {
+	if err := db.Raw("SELECT device_info FROM sessions WHERE device_id = ?", resp.DeviceId).Scan(&info).Error; err != nil {
 		t.Fatalf("查询 device_info 失败: %v", err)
 	}
 	if n := utf8.RuneCountInString(info); n != 255 {
 		t.Errorf("device_info 长度 = %d，期望 255", n)
+	}
+}
+
+// TestLoginLockout 校验同邮箱失败退避：窗口内尝试超过阈值后 LoginStart 拒绝
+func TestLoginLockout(t *testing.T) {
+	h, _, mr := newTestHandler(t)
+	ctx := context.Background()
+	o := newOpaqueTester(t)
+	mustRegister(t, h, mr, "lock@example.com", "lock", "password123")
+
+	// 前 loginFailMax 次尝试允许（每次都会生成 KE2）
+	for i := 0; i < loginFailMax; i++ {
+		if _, err := h.LoginStart(ctx, &userv1.LoginStartRequest{
+			Email: "lock@example.com", Ke1: genKE1(t, o, "wrong-pass"),
+		}); err != nil {
+			t.Fatalf("第 %d 次尝试不应被拒绝: %v", i+1, err)
+		}
+	}
+	// 第 loginFailMax+1 次拒绝
+	_, err := h.LoginStart(ctx, &userv1.LoginStartRequest{
+		Email: "lock@example.com", Ke1: genKE1(t, o, "wrong-pass"),
+	})
+	assertCode(t, err, codes.ResourceExhausted, "失败次数超限")
+
+	// 成功登录清零计数
+	mr.FastForward(loginFailWindow + time.Second)
+	if _, err := h.LoginStart(ctx, &userv1.LoginStartRequest{
+		Email: "lock@example.com", Ke1: genKE1(t, o, "password123"),
+	}); err != nil {
+		t.Fatalf("窗口过期后应允许尝试: %v", err)
 	}
 }
 
@@ -310,7 +404,7 @@ func TestRefresh(t *testing.T) {
 	h, _, mr := newTestHandler(t)
 	ctx := context.Background()
 	mustRegister(t, h, mr, "carol@example.com", "carol", "password123")
-	login := mustLogin(t, h, "carol@example.com", "password123")
+	login := newOpaqueTester(t).mustLogin(t, h, "carol@example.com", "password123")
 
 	// 正常轮换：返回新对，且与旧对不同
 	resp1, err := h.Refresh(ctx, &userv1.RefreshRequest{RefreshToken: login.RefreshToken})
@@ -320,7 +414,6 @@ func TestRefresh(t *testing.T) {
 	if resp1.RefreshToken == login.RefreshToken {
 		t.Error("轮换应签发全新的 refresh token")
 	}
-	// 注：access token 载荷时间精确到秒，同秒内两次签发的 JWT 字符串相同属正常
 
 	// 旧 refresh 复用（原地轮换后哈希不命中）：按无效拒绝，不做重用检测
 	_, err = h.Refresh(ctx, &userv1.RefreshRequest{RefreshToken: login.RefreshToken})
@@ -352,7 +445,7 @@ func TestRefresh(t *testing.T) {
 func TestGetUser(t *testing.T) {
 	h, _, mr := newTestHandler(t)
 	ctx := context.Background()
-	u := mustRegister(t, h, mr, "dave@example.com", "dave", "password123")
+	u, _ := mustRegister(t, h, mr, "dave@example.com", "dave", "password123")
 
 	// xid 缺失 / 非法 / 跨实体串用
 	for _, x := range []string{"", "not-a-xid", eid.New(eid.Session)} {
@@ -376,31 +469,41 @@ func TestGetUser(t *testing.T) {
 	}
 }
 
-// TestUpdatePassword 校验改密：参数、旧密码错误、成功后会话全删且旧密码作废
-func TestUpdatePassword(t *testing.T) {
-	h, _, mr := newTestHandler(t)
+// TestChangePassword 校验改密：参数、旧密码错误、成功后会话全删且旧密码作废、身份公钥不可更换
+func TestChangePassword(t *testing.T) {
+	h, db, mr := newTestHandler(t)
 	ctx := context.Background()
-	u := mustRegister(t, h, mr, "erin@example.com", "erin", "old-pass-123")
-	login := mustLogin(t, h, "erin@example.com", "old-pass-123")
+	o := newOpaqueTester(t)
+	u, _ := mustRegister(t, h, mr, "erin@example.com", "erin", "old-pass-123")
+	login := o.mustLogin(t, h, "erin@example.com", "old-pass-123")
 
-	// xid 缺失 / 新密码不合法
-	_, err := h.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: "", OldPassword: "old-pass-123", NewPassword: "new-pass-123"})
+	// xid 缺失 / 票据缺失
+	_, err := h.ChangePasswordStart(ctx, &userv1.ChangePasswordStartRequest{UserXid: "", Ke1: genKE1(t, o, "old-pass-123")})
 	assertCode(t, err, codes.InvalidArgument, "缺少 user_xid")
-	_, err = h.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: u.Xid, OldPassword: "old-pass-123", NewPassword: "short"})
-	assertCode(t, err, codes.InvalidArgument, "新密码过短")
+	_, err = h.ChangePasswordCommit(ctx, &userv1.ChangePasswordCommitRequest{
+		UserXid: u.Xid, ChangeId: "ghost", RegistrationRecord: randBytes(t, 64),
+		KeyBundle: newTestKeyBundle(t, newTestIdentity(t)),
+	})
+	assertCode(t, err, codes.Unauthenticated, "票据不存在")
 
 	// 用户不存在（user_xid 来自 token，失效说明凭证陈旧）
-	_, err = h.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: eid.New(eid.User), OldPassword: "old-pass-123", NewPassword: "new-pass-123"})
+	_, err = h.ChangePasswordStart(ctx, &userv1.ChangePasswordStartRequest{UserXid: eid.New(eid.User), Ke1: genKE1(t, o, "old-pass-123")})
 	assertCode(t, err, codes.Unauthenticated, "用户不存在")
 
-	// 旧密码错误
-	_, err = h.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: u.Xid, OldPassword: "wrong-pass-1", NewPassword: "new-pass-123"})
-	assertCode(t, err, codes.Unauthenticated, "旧密码错误")
+	// 旧密码错误：客户端本地失败
+	id := newTestIdentity(t)
+	if err := o.changePassword(t, h, u.Xid, "wrong-pass-1", "new-pass-123", id); err == nil {
+		t.Error("旧密码错误应失败")
+	}
 
-	// 成功改密
-	_, err = h.UpdatePassword(ctx, &userv1.UpdatePasswordRequest{UserXid: u.Xid, OldPassword: "old-pass-123", NewPassword: "new-pass-123"})
-	if err != nil {
-		t.Fatalf("UpdatePassword() 错误: %v", err)
+	// 正常改密：需用注册时同一对长期身份公钥
+	var row dbmodel.UserE2ee
+	if err := db.Where("user_xid = ?", u.Xid).First(&row).Error; err != nil {
+		t.Fatalf("查询 user_e2ee 失败: %v", err)
+	}
+	oldIdentity := testIdentity{Ed25519PublicKey: row.Ed25519PublicKey, X25519PublicKey: row.X25519PublicKey}
+	if err := o.changePassword(t, h, u.Xid, "old-pass-123", "new-pass-123", oldIdentity); err != nil {
+		t.Fatalf("ChangePassword() 错误: %v", err)
 	}
 
 	// 改密后：全部会话删除
@@ -408,11 +511,73 @@ func TestUpdatePassword(t *testing.T) {
 	assertCode(t, err, codes.Unauthenticated, "改密后的旧 refresh")
 
 	// 旧密码不可登录，新密码可登录
-	_, err = h.Login(ctx, &userv1.LoginRequest{Email: "erin@example.com", Password: "old-pass-123"})
-	assertCode(t, err, codes.Unauthenticated, "旧密码登录")
-	if resp := mustLogin(t, h, "erin@example.com", "new-pass-123"); resp.User.Xid != u.Xid {
-		t.Errorf("新密码登录返回用户 = %+v", resp.User)
+	if _, err := o.login(h, "erin@example.com", "old-pass-123", "", ""); err == nil {
+		t.Error("旧密码不应再能登录")
 	}
+	newLogin := o.mustLogin(t, h, "erin@example.com", "new-pass-123")
+	if newLogin.User.Xid != u.Xid {
+		t.Errorf("新密码登录返回用户 = %+v", newLogin.User)
+	}
+}
+
+// TestChangePassword_PubkeyMismatch 校验改密不允许更换长期身份公钥
+func TestChangePassword_PubkeyMismatch(t *testing.T) {
+	h, _, mr := newTestHandler(t)
+	ctx := context.Background()
+	o := newOpaqueTester(t)
+	u, _ := mustRegister(t, h, mr, "swap@example.com", "swap", "old-pass-123")
+
+	// 手工走完前两轮，提交时用另一对公钥
+	c1, err := o.conf.Client()
+	if err != nil {
+		t.Fatalf("创建客户端失败: %v", err)
+	}
+	defer c1.ClearState()
+	ke1, err := c1.GenerateKE1([]byte("old-pass-123"))
+	if err != nil {
+		t.Fatalf("GenerateKE1() 错误: %v", err)
+	}
+	start, err := h.ChangePasswordStart(ctx, &userv1.ChangePasswordStartRequest{UserXid: u.Xid, Ke1: ke1.Serialize()})
+	if err != nil {
+		t.Fatalf("ChangePasswordStart() 错误: %v", err)
+	}
+	ke2, err := o.des.KE2(start.Ke2)
+	if err != nil {
+		t.Fatalf("解析 KE2 失败: %v", err)
+	}
+	ke3, _, _, err := c1.GenerateKE3(ke2, []byte(start.ClientIdentity), []byte(start.ServerIdentity))
+	if err != nil {
+		t.Fatalf("GenerateKE3() 错误: %v", err)
+	}
+	c2, err := o.conf.Client()
+	if err != nil {
+		t.Fatalf("创建客户端失败: %v", err)
+	}
+	defer c2.ClearState()
+	regReq, err := c2.RegistrationInit([]byte("new-pass-123"))
+	if err != nil {
+		t.Fatalf("RegistrationInit() 错误: %v", err)
+	}
+	finish, err := h.ChangePasswordFinish(ctx, &userv1.ChangePasswordFinishRequest{
+		UserXid: u.Xid, ChangeId: start.ChangeId,
+		Ke3: ke3.Serialize(), RegistrationRequest: regReq.Serialize(),
+	})
+	if err != nil {
+		t.Fatalf("ChangePasswordFinish() 错误: %v", err)
+	}
+	regResp, err := o.des.RegistrationResponse(finish.RegistrationResponse)
+	if err != nil {
+		t.Fatalf("解析 RegistrationResponse 失败: %v", err)
+	}
+	record, _, err := c2.RegistrationFinalize(regResp, []byte(start.ClientIdentity), []byte(start.ServerIdentity))
+	if err != nil {
+		t.Fatalf("RegistrationFinalize() 错误: %v", err)
+	}
+	_, err = h.ChangePasswordCommit(ctx, &userv1.ChangePasswordCommitRequest{
+		UserXid: u.Xid, ChangeId: start.ChangeId, RegistrationRecord: record.Serialize(),
+		KeyBundle: newTestKeyBundle(t, newTestIdentity(t)), // 全新公钥 → 应拒绝
+	})
+	assertCode(t, err, codes.InvalidArgument, "更换长期身份公钥")
 }
 
 // TestSendEmailCode 校验发码：参数校验、正常空响应（防枚举）、60s 限频

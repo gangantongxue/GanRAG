@@ -32,7 +32,8 @@ func validConfig() *Config {
 			AccessTTL:  15 * time.Minute,
 			RefreshTTL: 168 * time.Hour,
 		},
-		Log: LogConfig{Output: "both", Level: "info", Format: "text", Directory: "./logs"},
+		Opaque: OpaqueConfig{KeyMaterial: "dGVzdA=="},
+		Log:    LogConfig{Output: "both", Level: "info", Format: "text", Directory: "./logs"},
 	}
 }
 
@@ -44,6 +45,12 @@ func TestValidate_OK(t *testing.T) {
 	}
 	if cfg.JWT.Issuer != "ganrag" {
 		t.Errorf("Issuer 默认值 = %q，期望 ganrag", cfg.JWT.Issuer)
+	}
+	if cfg.Opaque.ServerIdentity != DefaultOpaqueServerIdentity {
+		t.Errorf("Opaque.ServerIdentity 默认值 = %q，期望 %q", cfg.Opaque.ServerIdentity, DefaultOpaqueServerIdentity)
+	}
+	if cfg.Opaque.Suite != DefaultOpaqueSuite {
+		t.Errorf("Opaque.Suite 默认值 = %q，期望 %q", cfg.Opaque.Suite, DefaultOpaqueSuite)
 	}
 }
 
@@ -67,6 +74,8 @@ func TestValidate_Errors(t *testing.T) {
 		{"jwt.secret 为空", func(c *Config) { c.JWT.Secret = "" }, "jwt.secret"},
 		{"jwt.access_ttl 为 0", func(c *Config) { c.JWT.AccessTTL = 0 }, "jwt.access_ttl"},
 		{"jwt.refresh_ttl 为 0", func(c *Config) { c.JWT.RefreshTTL = 0 }, "jwt.refresh_ttl"},
+		{"opaque.key_material 为空", func(c *Config) { c.Opaque.KeyMaterial = "" }, "opaque.key_material"},
+		{"opaque.suite 不支持", func(c *Config) { c.Opaque.Suite = "unknown-suite" }, "opaque.suite"},
 		{"log.level 非法", func(c *Config) { c.Log.Level = "verbose" }, "log.level"},
 		{"log.output 非法", func(c *Config) { c.Log.Output = "stdout" }, "log.output"},
 		{"log.format 非法", func(c *Config) { c.Log.Format = "xml" }, "log.format"},
